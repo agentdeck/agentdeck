@@ -2,8 +2,7 @@
 
 **The game console for AI agents.**
 
-An open system for putting AI agents inside explicit game worlds, observing what
-they do, and producing traceable knowledge about their behavior.
+A research platform for analyzing AI agent behavior through game scenarios.
 
 [Why Games?](#-why-games) · [Replay](#-run-record-replay) · [Quick Start](#-quick-start) · [Research Arc](docs/research-arc.md) · [Research Artifacts](research/README.md) · [Current Boundary](#current-04-scope-boundary) · [Docs](docs/README.md) · [Examples](examples/README.md) · [Specs](specs/SPEC.md) · [AI-First](#spec-driven-and-ai-first-by-design)
 
