@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import traceback
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -11,6 +12,7 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence
 
 from .session import SessionContext
 from .types import LogLevel
+from .secrets import credential_values, redact
 
 
 def _level_to_logging(level: LogLevel) -> int:
@@ -87,7 +89,12 @@ class AgentDeckLogger:
 
         self._logger = logging.getLogger(f"agentdeck.{session.session_id}")
         self._logger.setLevel(logging.DEBUG)
+        for handler in self._logger.handlers:
+            if getattr(handler, "_agentdeck_owned", False):
+                handler.close()
         self._logger.handlers.clear()
+        self._installed_handlers: List[logging.Handler] = []
+        self._closed = False
         # Prevent propagation to root logger to avoid duplicate output
         self._logger.propagate = False
         self._install_handlers()
@@ -98,6 +105,18 @@ class AgentDeckLogger:
     @property
     def logger(self) -> logging.Logger:
         return self._logger
+
+    def close(self) -> None:
+        """Release session-owned streams without closing caller-owned handlers."""
+        if self._closed:
+            return
+        self._closed = True
+        for handler in self._installed_handlers:
+            self._logger.removeHandler(handler)
+            if getattr(handler, "_agentdeck_owned", False):
+                handler.flush()
+                handler.close()
+        self._installed_handlers.clear()
 
     def with_batch(self, batch_id: Optional[str]) -> None:
         self.context.update(batch_id=batch_id)
@@ -250,6 +269,7 @@ class AgentDeckLogger:
         messages: Iterable[Dict[str, Any]],
         temperature: Optional[float],
         max_tokens: Optional[int],
+        instructions: Optional[str] = None,
         phase: Optional[str] = None,
         match_id: Optional[str] = None,
         turn_number: Optional[int] = None,
@@ -260,6 +280,7 @@ class AgentDeckLogger:
             "temperature": temperature,
             "max_tokens": max_tokens,
             "messages": list(messages),
+            "instructions": instructions,
         }
         prefix = self._format_api_prefix(
             player=player,
@@ -299,9 +320,9 @@ class AgentDeckLogger:
         *,
         player: str,
         model: str,
-        tokens_in: int,
-        tokens_out: int,
-        cost: float,
+        tokens_in: Optional[int],
+        tokens_out: Optional[int],
+        cost: Optional[float],
         duration: float,
         phase: Optional[str] = None,
         match_id: Optional[str] = None,
@@ -315,9 +336,12 @@ class AgentDeckLogger:
             turn_number=turn_number,
             call_id=call_id,
         )
+        cost_text = "unknown" if cost is None else f"${cost:.5f}"
+        tokens_in_text = "unknown" if tokens_in is None else str(tokens_in)
+        tokens_out_text = "unknown" if tokens_out is None else str(tokens_out)
         self._debug(
-            f"{prefix} API call model={model} tokens_in={tokens_in} tokens_out={tokens_out} "
-            f"cost=${cost:.5f} duration={duration:.2f}s"
+            f"{prefix} API call model={model} tokens_in={tokens_in_text} tokens_out={tokens_out_text} "
+            f"cost={cost_text} duration={duration:.2f}s"
         )
 
     def retry(self, *, player: str, attempt: int, error: str, backoff: float) -> None:
@@ -328,18 +352,24 @@ class AgentDeckLogger:
     # ------------------------------------------------------------------
     # Severity helpers
     # ------------------------------------------------------------------
-    def info(self, message: str) -> None:
-        self._info(message)
+    def info(self, message: str, *, extra: Optional[Dict[str, Any]] = None) -> None:
+        self._log(logging.INFO, message, extra=extra)
 
-    def debug(self, message: str) -> None:
-        self._debug(message)
+    def debug(self, message: str, *, extra: Optional[Dict[str, Any]] = None) -> None:
+        self._log(logging.DEBUG, message, extra=extra)
 
-    def warning(self, message: str) -> None:
-        self._warning(message)
+    def warning(self, message: str, *, extra: Optional[Dict[str, Any]] = None) -> None:
+        self._log(logging.WARNING, message, extra=extra)
 
-    def error(self, message: str, *, error: Optional[BaseException] = None) -> None:
+    def error(
+        self,
+        message: str,
+        *,
+        error: Optional[BaseException] = None,
+        extra: Optional[Dict[str, Any]] = None,
+    ) -> None:
         exc = (type(error), error, error.__traceback__) if error else None
-        self._log(logging.ERROR, message, exc_info=exc)
+        self._log(logging.ERROR, message, exc_info=exc, extra=extra)
 
     # ------------------------------------------------------------------
     # Internal helpers
@@ -357,7 +387,7 @@ class AgentDeckLogger:
             self.log_dir.mkdir(parents=True, exist_ok=True)
             for level in self.config.file_levels:
                 file_path = self.log_dir / f"{level.value}.log"
-                handler = logging.FileHandler(file_path, encoding="utf-8")
+                handler: logging.Handler = logging.FileHandler(file_path, encoding="utf-8")
                 handler.setLevel(_level_to_logging(level))
                 handler.setFormatter(self._make_formatter(is_file=True))
                 handlers.append(handler)
@@ -370,7 +400,10 @@ class AgentDeckLogger:
             handlers.append(logging.NullHandler())
 
         for handler in handlers:
+            if not any(handler is extra for extra in self.config.extra_handlers):
+                setattr(handler, "_agentdeck_owned", True)
             self._logger.addHandler(handler)
+        self._installed_handlers = handlers
 
     def _make_formatter(self, *, is_file: bool) -> logging.Formatter:
         if self.config.log_format == "detailed" or is_file:
@@ -381,9 +414,31 @@ class AgentDeckLogger:
             datefmt = "%H:%M:%S"
         return logging.Formatter(fmt, datefmt=datefmt)
 
-    def _log(self, level: int, message: str, *, exc_info: Optional[Any] = None) -> None:
+    def _log(
+        self,
+        level: int,
+        message: str,
+        *,
+        exc_info: Optional[Any] = None,
+        extra: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        if self._closed:
+            return
+        secrets = credential_values()
+        message = redact(message, secrets)
+        if exc_info:
+            # Persist the diagnostic chain as redacted text; raw exception
+            # objects must not reach externally supplied log handlers.
+            message += "\n" + redact("".join(traceback.format_exception(*exc_info)), secrets)
+            exc_info = None
         self._logger.log(
-            level, message, extra={"log_context": self.context.to_dict()}, exc_info=exc_info
+            level,
+            message,
+            extra={
+                "log_context": self.context.to_dict(),
+                "diagnostic_extra": redact(extra or {}, secrets),
+            },
+            exc_info=exc_info,
         )
 
     def _info(self, message: str) -> None:

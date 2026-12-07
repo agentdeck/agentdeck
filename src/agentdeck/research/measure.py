@@ -10,7 +10,7 @@ import json
 import math
 import re
 import sys
-import threading
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
 from types import MappingProxyType
@@ -18,10 +18,11 @@ from typing import Any, Callable, Mapping, Protocol, Sequence
 
 import yaml
 
+from agentdeck.core._source_loading import authored_source
+
 from ._canonical import freeze_json, sha256_file, sha256_json, thaw_json
 
 _PORTABLE_ID = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
-_PREPARATION_LOCK = threading.RLock()
 
 
 class CorpusRecordLike(Protocol):
@@ -65,8 +66,16 @@ class MeasureDeclaration:
     material_distributions: tuple[str, ...]
     source_path: Path = field(compare=False, repr=False)
     package_root: Path = field(compare=False, repr=False)
+    analysis_eligibility: str = "completed_records"
 
     def __post_init__(self) -> None:
+        if not isinstance(self.analysis_eligibility, str) or self.analysis_eligibility not in {
+            "completed_records",
+            "observed_records",
+        }:
+            raise ValueError(
+                "Measure analysis_eligibility must be completed_records or observed_records"
+            )
         object.__setattr__(self, "parameters", freeze_json(self.parameters))
         object.__setattr__(self, "artifacts", tuple(self.artifacts))
         object.__setattr__(self, "material_distributions", tuple(self.material_distributions))
@@ -85,6 +94,11 @@ class MeasureDeclaration:
             "implementation": implementation,
             "parameters": thaw_json(self.parameters),
             "material_distributions": list(self.material_distributions),
+            **(
+                {"analysis_eligibility": self.analysis_eligibility}
+                if self.analysis_eligibility != "completed_records"
+                else {}
+            ),
         }
 
 
@@ -232,7 +246,7 @@ def load_measure(path: str | Path, measure_id: str) -> MeasureDeclaration:
         raise ValueError(f"Measure manifest could not be read: {exc}") from exc
     if not isinstance(payload, Mapping) or set(payload) != {"schema_version", "measures"}:
         raise ValueError("Measure manifest must contain only schema_version and measures")
-    if payload.get("schema_version") != 1:
+    if type(payload.get("schema_version")) is not int or payload["schema_version"] != 1:
         raise ValueError("Measure manifest schema_version must equal 1")
     items = payload.get("measures")
     if not isinstance(items, list) or not items:
@@ -306,20 +320,31 @@ def evaluate_measure(prepared: PreparedMeasure, corpus: RecordCorpusLike) -> Mea
     """Evaluate one prepared deterministic Measure over one exact Record corpus."""
 
     current = prepare_measure(prepared.declaration)
-    if current.measure_sha256 != prepared.measure_sha256:
+    if current.as_dict() != prepared.as_dict():
         raise ValueError(
             "Prepared Measure changed before evaluation: "
             f"expected {prepared.measure_sha256}, observed {current.measure_sha256}"
         )
-    if not isinstance(corpus.corpus_sha256, str) or len(corpus.corpus_sha256) != 64:
-        raise ValueError("Measure requires an identified RecordCorpus")
+    from .evidence import _measure_eligibility_diagnostics, _validate_corpus
+
+    validated_corpus = _validate_corpus(corpus)
+    ineligible = _measure_eligibility_diagnostics(
+        validated_corpus, prepared.declaration.analysis_eligibility
+    )
+    if ineligible:
+        raise ValueError(f"Measure input is ineligible: {ineligible[-1].message}")
     measure_input = MeasureInput(
         corpus_sha256=corpus.corpus_sha256,
         records=tuple(corpus.records),
         parameters=prepared.declaration.parameters,
     )
-    function = _resolve_function(prepared.declaration)
-    raw = function(measure_input)
+    if prepared.declaration.implementation_kind == "builtin":
+        raw = _BUILTINS[prepared.declaration.implementation](measure_input)
+    else:
+        with _custom_function(prepared.declaration, prepared.artifacts) as function:
+            _verify_artifacts(prepared.declaration, prepared.artifacts)
+            raw = function(measure_input)
+            _verify_artifacts(prepared.declaration, prepared.artifacts)
     if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes, bytearray)):
         raise ValueError("Measure implementation must return a sequence of results")
     results = tuple(_prepare_result(item, corpus) for item in raw)
@@ -359,7 +384,13 @@ def _parse_measure(value: Any, index: int, source: Path) -> MeasureDeclaration:
     location = f"measures[{index}]"
     if not isinstance(value, Mapping):
         raise ValueError(f"{location} must be a mapping")
-    allowed = {"id", "implementation", "parameters", "material_distributions"}
+    allowed = {
+        "id",
+        "implementation",
+        "parameters",
+        "material_distributions",
+        "analysis_eligibility",
+    }
     unknown = set(value) - allowed
     if unknown:
         raise ValueError(f"{location} contains unsupported fields: {', '.join(sorted(unknown))}")
@@ -416,6 +447,7 @@ def _parse_measure(value: Any, index: int, source: Path) -> MeasureDeclaration:
         material_distributions=tuple(distributions),
         source_path=source,
         package_root=source.parent,
+        analysis_eligibility=value.get("analysis_eligibility", "completed_records"),
     )
 
 
@@ -435,70 +467,55 @@ def _prepare_custom_function(
                 size=len(payload),
             )
         )
-    return tuple(artifacts), _load_custom_function(declaration)
+    with _custom_function(declaration, artifacts) as function:
+        for artifact in artifacts:
+            if (
+                sha256_file(_resolve_inside(declaration.package_root, artifact.path))
+                != artifact.sha256
+            ):
+                raise ValueError("Measure source artifacts changed during preparation")
+        return tuple(artifacts), function
 
 
-def _resolve_function(
-    declaration: MeasureDeclaration,
-) -> Callable[[MeasureInput], Sequence[Any]]:
-    if declaration.implementation_kind == "builtin":
-        return _BUILTINS[declaration.implementation]
-    return _load_custom_function(declaration)
+def _verify_artifacts(
+    declaration: MeasureDeclaration, artifacts: Sequence[MeasureArtifact]
+) -> None:
+    for artifact in artifacts:
+        if sha256_file(_resolve_inside(declaration.package_root, artifact.path)) != artifact.sha256:
+            raise ValueError("Measure source artifacts changed during invocation")
 
 
-def _load_custom_function(
-    declaration: MeasureDeclaration,
-) -> Callable[[MeasureInput], Sequence[Any]]:
+@contextmanager
+def _custom_function(declaration: MeasureDeclaration, artifacts: Sequence[MeasureArtifact] = ()):
+
     file_name, function_name = declaration.implementation.split(":", 1)
     path = _resolve_inside(declaration.package_root, file_name)
-    module_name = f"agentdeck_measure_{sha256_file(path)[:24]}"
-    with _PREPARATION_LOCK:
-        package_root = declaration.package_root.resolve()
-        previous_modules = {
-            name: module
-            for name, module in sys.modules.items()
-            if _module_is_inside(module, package_root)
-        }
-        for name in previous_modules:
-            sys.modules.pop(name, None)
+    expected = {
+        _resolve_inside(declaration.package_root, artifact.path): artifact.sha256
+        for artifact in artifacts
+    }
+    source = path.read_bytes()
+    source_hash = hashlib.sha256(source).hexdigest()
+    if path in expected and source_hash != expected[path]:
+        raise ValueError("Measure source identity changed during loading")
+    module_name = f"agentdeck_measure_{source_hash[:24]}"
+    with authored_source(declaration.package_root, expected_sources=expected):
         spec = importlib.util.spec_from_file_location(module_name, path)
         if spec is None or spec.loader is None:
             raise ValueError(f"Could not load custom Measure entrypoint: {file_name}")
         module = importlib.util.module_from_spec(spec)
-        previous = sys.dont_write_bytecode
-        sys.dont_write_bytecode = True
-        sys.path.insert(0, str(declaration.package_root))
         sys.modules[module_name] = module
         try:
-            spec.loader.exec_module(module)
+            exec(compile(source, str(path), "exec"), module.__dict__)
             function = getattr(module, function_name, None)
             if not callable(function):
                 raise ValueError(f"Custom Measure function is missing: {function_name}")
-            return function
+            yield function
         finally:
             sys.modules.pop(module_name, None)
-            for name in tuple(sys.modules):
-                candidate_module = sys.modules.get(name)
-                if candidate_module is not None and _module_is_inside(
-                    candidate_module, package_root
-                ):
-                    sys.modules.pop(name, None)
-            sys.modules.update(previous_modules)
-            sys.path.pop(0)
-            sys.dont_write_bytecode = previous
 
 
-def _module_is_inside(module: Any, root: Path) -> bool:
-    source = getattr(module, "__file__", None)
-    if not isinstance(source, str):
-        return False
-    try:
-        return Path(source).resolve().is_relative_to(root)
-    except (OSError, RuntimeError):
-        return False
-
-
-def _prepare_result(value: Any, corpus: RecordCorpusLike) -> MeasureResult:
+def _prepare_result(value: Any, corpus: RecordCorpusLike | None) -> MeasureResult:
     if isinstance(value, MeasureResult):
         payload = value.identity_payload()
     elif isinstance(value, Mapping):
@@ -565,9 +582,14 @@ def _prepare_result(value: Any, corpus: RecordCorpusLike) -> MeasureResult:
             raise ValueError("Measure result support count must be an integer >= 0")
         if not isinstance(support_unit, str) or not _PORTABLE_ID.fullmatch(support_unit):
             raise ValueError("Measure result support unit must be portable")
-    sources = tuple(_source_locator(item, corpus) for item in payload.get("sources", []))
+    raw_sources = payload.get("sources", [])
+    if not isinstance(raw_sources, (list, tuple)):
+        raise ValueError("Measure result sources must be a sequence")
+    sources = tuple(_source_locator(item, corpus) for item in raw_sources)
     diagnostic = None
     if raw_diagnostic is not None:
+        if set(raw_diagnostic) != {"code", "message"}:
+            raise ValueError("Measure diagnostic must contain only code and message")
         code = raw_diagnostic.get("code")
         message = raw_diagnostic.get("message")
         if not isinstance(code, str) or not _PORTABLE_ID.fullmatch(code):
@@ -592,13 +614,18 @@ def _prepare_result(value: Any, corpus: RecordCorpusLike) -> MeasureResult:
     )
 
 
-def _source_locator(value: Any, corpus: RecordCorpusLike) -> SourceLocator:
+def _source_locator(value: Any, corpus: RecordCorpusLike | None) -> SourceLocator:
     if not isinstance(value, Mapping) or set(value) != {"record_sha256", "pointer"}:
         raise ValueError("SourceLocator must contain record_sha256 and pointer")
     record_hash = value.get("record_sha256")
     pointer = value.get("pointer")
     if not isinstance(record_hash, str) or not isinstance(pointer, str):
         raise ValueError("SourceLocator fields must be strings")
+    if not re.fullmatch(r"[0-9a-f]{64}", record_hash):
+        raise ValueError("SourceLocator record_sha256 must be a lowercase SHA-256")
+    _validate_pointer(pointer)
+    if corpus is None:
+        return SourceLocator(record_hash, pointer)
     records = {record.record_sha256: record for record in corpus.records}
     if record_hash not in records:
         raise ValueError(f"SourceLocator references Record outside corpus: {record_hash}")
@@ -606,7 +633,13 @@ def _source_locator(value: Any, corpus: RecordCorpusLike) -> SourceLocator:
     return SourceLocator(record_hash, pointer)
 
 
+def _validate_pointer(pointer: str) -> None:
+    if pointer and (not pointer.startswith("/") or re.search(r"~(?![01])", pointer)):
+        raise ValueError(f"Invalid RFC 6901 JSON Pointer: {pointer!r}")
+
+
 def _resolve_json_pointer(value: Any, pointer: str) -> Any:
+    _validate_pointer(pointer)
     if pointer == "":
         return value
     if not pointer.startswith("/"):
@@ -619,6 +652,8 @@ def _resolve_json_pointer(value: Any, pointer: str) -> Any:
                 raise ValueError(f"JSON Pointer does not resolve: {pointer!r}")
             current = current[part]
         elif isinstance(current, (list, tuple)):
+            if not re.fullmatch(r"0|[1-9][0-9]*", part):
+                raise ValueError(f"JSON Pointer does not resolve: {pointer!r}")
             try:
                 index = int(part)
                 current = current[index]
@@ -660,8 +695,6 @@ def _validate_result_value(value: Any) -> None:
         for item in value:
             _validate_scalar(item, "Measure result value")
         return
-    if value is None:
-        raise ValueError("Available Measure result value cannot be null")
     _validate_scalar(value, "Measure result value")
 
 
@@ -683,12 +716,20 @@ def _builtin_record_count(input_value: MeasureInput) -> Sequence[Mapping[str, An
 
 
 def _builtin_total_cost(input_value: MeasureInput) -> Sequence[Mapping[str, Any]]:
+    from ..core.usage import record_coverage
+
     totals: dict[str, float] = {}
     for record in input_value.records:
         metadata = record.payload.get("metadata") or {}
-        match = metadata.get("match") if isinstance(metadata, Mapping) else {}
-        cost = match.get("cost") if isinstance(match, Mapping) else None
-        if cost is None:
+        raw_match = metadata.get("match") if isinstance(metadata, Mapping) else None
+        match = raw_match if isinstance(raw_match, Mapping) else {}
+        cost = match.get("cost")
+        coverage = record_coverage(record.payload)
+        if (
+            cost is None
+            or match.get("cost_status") == "unavailable"
+            or not coverage["cost"]["complete"]
+        ):
             return [
                 {
                     "metric": "total-cost",
@@ -696,7 +737,7 @@ def _builtin_total_cost(input_value: MeasureInput) -> Sequence[Mapping[str, Any]
                     "status": "unavailable",
                     "diagnostic": {
                         "code": "measure.input-missing",
-                        "message": "at least one Record has no metadata.match.cost",
+                        "message": "at least one Record has unavailable metadata.match.cost",
                     },
                 }
             ]

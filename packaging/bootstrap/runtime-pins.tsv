@@ -1,0 +1,2 @@
+# Release preparation populates this file from verified runtime manifests.
+# version<TAB>target<TAB>https-url<TAB>sha256<TAB>filename

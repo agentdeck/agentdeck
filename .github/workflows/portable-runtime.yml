@@ -1,0 +1,184 @@
+name: Portable runtime candidates
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - 'release-candidate/**'
+  pull_request:
+    paths:
+      - 'src/**'
+      - 'specs/**'
+      - 'examples/**'
+      - 'docs/**'
+      - 'README.md'
+      - 'CONTRIBUTING.md'
+      - 'packaging/**'
+      - 'tests/packaging/**'
+      - 'pyproject.toml'
+      - 'setup.py'
+      - 'MANIFEST.in'
+      - '.github/workflows/portable-runtime.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  canonical-library:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    outputs:
+      wheel_sha256: ${{ steps.canonical.outputs.wheel_sha256 }}
+      documentation_manifest_sha256: ${{ steps.canonical.outputs.documentation_manifest_sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
+        with:
+          python-version: '3.11'
+      - name: Install library build tools
+        run: python -m pip install build
+      - name: Build canonical sdist and wheel once
+        run: python -m build
+      - name: Verify canonical documentation and record shared input hashes
+        id: canonical
+        shell: python
+        run: |
+          import hashlib, json, os, pathlib, subprocess, tarfile, zipfile
+          wheel, = pathlib.Path('dist').glob('*.whl')
+          sdist, = pathlib.Path('dist').glob('*.tar.gz')
+          assert wheel.name.endswith('-py3-none-any.whl'), wheel.name
+          with zipfile.ZipFile(wheel) as package, tarfile.open(sdist) as source:
+              index_bytes = package.read('agentdeck/documentation-index.json')
+              index = json.loads(index_bytes)
+              assert index['source_commit'] == os.environ['GITHUB_SHA']
+              assert index['source_dirty'] is False
+              prefix = source.getnames()[0].split('/')[0]
+              assert source.extractfile(f'{prefix}/documentation-index.json').read() == index_bytes
+              for document in index['documents']:
+                  canonical = subprocess.check_output(['git', 'show', f"{index['source_commit']}:{document['source_path']}"])
+                  assert package.read(f"agentdeck/{document['path']}") == canonical, document['source_path']
+                  assert source.extractfile(f"{prefix}/{document['source_path']}").read() == canonical, document['source_path']
+                  assert hashlib.sha256(canonical).hexdigest() == document['sha256']
+          receipt = {
+              'source_commit': index['source_commit'],
+              'source_dirty': False,
+              'wheel': wheel.name,
+              'wheel_sha256': hashlib.sha256(wheel.read_bytes()).hexdigest(),
+              'sdist': sdist.name,
+              'sdist_sha256': hashlib.sha256(sdist.read_bytes()).hexdigest(),
+              'documentation_manifest_sha256': index['manifest_sha256'],
+              'document_count': len(index['documents']),
+          }
+          pathlib.Path('dist/canonical-library.json').write_text(json.dumps(receipt, indent=2) + '\n', encoding='utf-8')
+          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
+              for key in ('wheel_sha256', 'documentation_manifest_sha256'):
+                  output.write(f'{key}={receipt[key]}\n')
+      - name: Preserve canonical release library inputs
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: canonical-library
+          if-no-files-found: error
+          path: dist/*
+
+  native-runtime:
+    needs: canonical-library
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: linux-x86_64-glibc
+            runner: ubuntu-22.04
+          - target: windows-x86_64
+            runner: windows-2025
+          - target: macos-arm64
+            runner: macos-15
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
+        with:
+          python-version: '3.11'
+      - name: Install build tools (build host only)
+        run: python -m pip install pytest
+      - name: Download the shared canonical library
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: canonical-library
+          path: dist
+      - name: Test archive safety and locks
+        run: python -m pytest -o addopts= --confcutdir=tests/packaging tests/packaging -q
+      - name: Assemble locked runtime and execute native import/doctor checks
+        shell: python
+        env:
+          CANONICAL_WHEEL_SHA256: ${{ needs.canonical-library.outputs.wheel_sha256 }}
+          CANONICAL_DOCS_SHA256: ${{ needs.canonical-library.outputs.documentation_manifest_sha256 }}
+        run: |
+          import hashlib, json, os, pathlib, subprocess, sys
+          wheel, = pathlib.Path('dist').glob('*.whl')
+          assert hashlib.sha256(wheel.read_bytes()).hexdigest() == os.environ['CANONICAL_WHEEL_SHA256'], 'Canonical wheel SHA256 mismatch'
+          target = '${{ matrix.target }}'
+          subprocess.run([sys.executable, 'packaging/runtime.py', 'build', '--target', target, '--wheel', str(wheel), '--output', 'dist/runtime'], check=True)
+          outer = json.loads(pathlib.Path(f'dist/runtime/{target}.manifest.json').read_text(encoding='utf-8'))
+          internal = pathlib.Path(f"dist/runtime/runtime-{outer['version']}-{target}/runtime-manifest.json")
+          provenance = json.loads(internal.read_text(encoding='utf-8'))
+          assert provenance['wheel_sha256'] == os.environ['CANONICAL_WHEEL_SHA256'], 'Runtime used a different wheel'
+          assert provenance['specs_manifest_sha256'] == os.environ['CANONICAL_DOCS_SHA256'], 'Runtime documentation differs from canonical library'
+          assert provenance['source_commit'] == os.environ['GITHUB_SHA'] and provenance['source_dirty'] is False, 'Runtime source provenance mismatch'
+      - name: Bootstrap without global runtimes and run offline acceptance
+        shell: python
+        run: |
+          import json, os, pathlib, shutil, subprocess, sys, tempfile, time
+          target = '${{ matrix.target }}'
+          manifest = json.loads(pathlib.Path(f'dist/runtime/{target}.manifest.json').read_text(encoding='utf-8'))
+          archive = (pathlib.Path('dist/runtime') / manifest['filename']).resolve()
+          temporary = pathlib.Path(tempfile.mkdtemp())
+          destination = temporary / 'Usuário AgentDeck espaço & literal'
+          pins = temporary / 'reviewed-pins.tsv'
+          pins.write_text(chr(9).join([manifest['version'], target, manifest['url'], manifest['sha256'], manifest['filename']]) + chr(10), encoding='utf-8')
+          env = dict(os.environ)
+          if os.name == 'nt':
+              system = pathlib.Path(os.environ['SystemRoot']) / 'System32'
+              env['PATH'] = str(system)
+              shell = system / 'WindowsPowerShell/v1.0/powershell.exe'
+              base = [str(shell), '-NoProfile', '-NonInteractive', '-File', str(pathlib.Path('packaging/bootstrap/setup.ps1').resolve()), '-Version', manifest['version'], '-DataDir', str(destination), '-Pins', str(pins)]
+              first = base + ['-Archive', str(archive)]
+          else:
+              native = temporary / 'native-tools'
+              native.mkdir()
+              for name in ('sh', 'dirname', 'uname', 'cat', 'awk', 'tar', 'gzip', 'mkdir', 'mv', 'rm', 'rmdir', 'sleep', 'mktemp', 'chmod', 'tr', 'wc', 'cp', 'getconf', 'sha256sum', 'shasum'):
+                  resolved = shutil.which(name)
+                  if resolved: (native / name).symlink_to(resolved)
+              env['PATH'] = str(native)
+              base = ['sh', str(pathlib.Path('packaging/bootstrap/setup.sh').resolve()), '--version', manifest['version'], '--data-dir', str(destination), '--pins', str(pins)]
+              first = base + ['--archive', str(archive)]
+          for name in ('python', 'python3', 'pip', 'uv', 'node', 'npm', 'git'):
+              assert not shutil.which(name, path=env['PATH']), name
+          samples = []
+          for label, command in [('prepare', first), ('reuse', base)]:
+              start = time.monotonic()
+              result = subprocess.run(command, env=env, capture_output=True, text=True, encoding='utf-8', errors='strict', timeout=600)
+              pathlib.Path(f'dist/runtime/bootstrap-{label}.stdout.log').write_text(result.stdout, encoding='utf-8')
+              pathlib.Path(f'dist/runtime/bootstrap-{label}.stderr.log').write_text(result.stderr, encoding='utf-8')
+              assert result.returncode == 0, result.stderr
+              samples.append({'label': label, 'seconds': time.monotonic() - start, 'command': command, 'exit_code': result.returncode})
+              launcher = pathlib.Path(result.stdout.strip())
+              assert launcher.is_file(), result.stdout
+          pathlib.Path('dist/runtime/bootstrap.json').write_text(json.dumps({'target': target, 'global_tools_absent': True, 'samples': samples}, indent=2))
+          args = [sys.executable, 'packaging/acceptance.py', '--launcher', str(launcher), '--output', str(pathlib.Path('dist/runtime/acceptance').resolve())]
+          subprocess.run(args, check=True)
+      - name: Upload candidate and native evidence (no publishing)
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: portable-${{ matrix.target }}
+          if-no-files-found: error
+          path: |
+            dist/*.whl
+            dist/*.tar.gz
+            dist/canonical-library.json
+            dist/runtime/agentdeck-runtime-*.tar.gz
+            dist/runtime/agentdeck-runtime-*.zip
+            dist/runtime/*.manifest.json
+            dist/runtime/bootstrap*
+            dist/runtime/acceptance/**

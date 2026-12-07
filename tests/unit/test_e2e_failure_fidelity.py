@@ -5,7 +5,6 @@ import itertools
 import inspect
 import json
 import threading
-from dataclasses import asdict
 from pathlib import Path
 
 import pytest
@@ -19,7 +18,6 @@ from agentdeck import (
     GameStatus,
     MockPlayer,
     PlayerFactory,
-    RenderResult,
     StudyExecutionError,
     TurnBasedGame,
     execute_prepared_assembly,
@@ -168,8 +166,11 @@ def test_unexpected_failure_records_only_observed_state(tmp_path, concurrency):
             raise ValueError("transition was never committed")
 
     with AgentDeck(game=FailingGame(), session=config(tmp_path, concurrency)) as deck:
-        with pytest.raises(RuntimeError, match="FailingGame.update"):
+        with pytest.raises(ValueError, match="transition was never committed") as captured:
             deck.play([MockPlayer("C", actions=["WAIT"])], matches=2)
+        assert str(captured.value) == "transition was never committed"
+        assert captured.value.match_context["player_name"] == "C"
+        assert captured.value.match_context["turn_number"] == 1
         if concurrency == 1:
             assert deck.console.game is None
             assert deck.console.players == []
@@ -177,7 +178,22 @@ def test_unexpected_failure_records_only_observed_state(tmp_path, concurrency):
     assert observed
     assert all(r["final_state"]["done"] is False for r in observed)
     assert all(r["metadata"]["match"]["outcome"] == "execution_error" for r in observed)
-    assert all(not any(e["type"] == "gameplay" for e in r["events"]) for r in observed)
+    assert all(r["metadata"]["match"]["error_type"] == "ValueError" for r in observed)
+    for record in observed:
+        turns = [event["data"] for event in record["events"] if event["type"] == "gameplay"]
+        assert len(turns) == 1
+        turn = turns[0]
+        assert turn["state_before"] == turn["state_after"]
+        assert turn["state_after"]["done"] is False
+        assert turn["action"]["value"] == "WAIT"
+        assert turn["action"]["metadata"]["application_error"] == {
+            "type": "ValueError",
+            "message": "transition was never committed",
+            "committed": False,
+            "state_snapshot": "last_committed",
+        }
+        assert turn["interaction"]["response_text"] == "ACTION: WAIT"
+        assert turn["interaction"]["prompt_text"]
 
 
 def test_parallel_failure_drains_started_workers_and_preserves_cost(tmp_path):
@@ -204,17 +220,18 @@ def test_parallel_failure_drains_started_workers_and_preserves_cost(tmp_path):
     with AgentDeck(
         game=FailingGame(), session=config(tmp_path, 2), runtime_monitors=[FailureMonitor()]
     ) as deck:
-        with pytest.raises(RuntimeError, match="FailingGame.update") as captured:
+        with pytest.raises(ValueError, match="injected game transition failure") as captured:
             deck.play([player], matches=2)
-    assert isinstance(captured.value.__cause__, ValueError)
-    assert str(captured.value.__cause__) == "injected game transition failure"
+    assert str(captured.value) == "injected game transition failure"
+    assert captured.value.match_context["player_name"] == "C"
+    assert captured.value.match_context["turn_number"] == 1
     observed = records(tmp_path)
     assert len(observed) == 2
     failed = next(r for r in observed if r["metadata"]["match"].get("outcome") == "execution_error")
     successful = next(r for r in observed if r is not failed)
     assert failed["final_state"]["done"] is False
     assert failed["winner"] is None
-    assert failed["metadata"]["match"]["error_type"] == "RuntimeError"
+    assert failed["metadata"]["match"]["error_type"] == "ValueError"
     assert successful["final_state"]["done"] is True
     assert player.total_cost == pytest.approx(0.04)
     assert player.total_tokens == 40
@@ -270,24 +287,6 @@ def test_construction_failure_preserves_previous_assembly_run(tmp_path, monkeypa
     assert isinstance(captured.value.__cause__, ValueError)
 
 
-def test_renderer_metadata_snapshot_supports_json_and_deepcopy():
-    metadata = {"sections": [{"name": "original"}]}
-    rendered = RenderResult("view", metadata)
-    metadata["sections"][0]["name"] = "changed"
-    assert rendered.metadata["sections"][0]["name"] == "original"
-    with pytest.raises(TypeError, match="immutable"):
-        rendered.metadata["sections"][0]["name"] = "changed"
-    with pytest.raises(TypeError, match="immutable"):
-        rendered.metadata["sections"].append("extra")
-    copied = copy.deepcopy(rendered)
-    with pytest.raises(TypeError, match="immutable"):
-        copied.metadata.clear()
-    assert json.loads(json.dumps(asdict(rendered))) == {
-        "text": "view",
-        "metadata": {"sections": [{"name": "original"}]},
-    }
-
-
 def test_paid_handshake_subtotal_survives_unavailable_response_and_receipts(tmp_path):
     source = (
         """
@@ -319,21 +318,30 @@ def create_assembly():
     payload["cells"][0]["assembly_run"] = "paid-then-unavailable"
     manifest = write_study(tmp_path / "study", payload=payload, assembly=source)
     prepared = prepare_study(manifest)
-    execution = execute_prepared_study(
-        manifest, prepared, select_study(prepared, all_groups=True), output_root=tmp_path / "runs"
-    )
+    with pytest.raises(StudyExecutionError) as failure:
+        execute_prepared_study(
+            manifest,
+            prepared,
+            select_study(prepared, all_groups=True),
+            output_root=tmp_path / "runs",
+        )
+    execution = load_study_execution(failure.value.receipt_path)
+    assert execution.complete is False
     observed = records(tmp_path / "runs")
     assert len(observed) == 1
     match = observed[0]["metadata"]["match"]
     assert match["cost"] is None
     assert match["known_cost_usd"] == pytest.approx(0.01)
-    assert execution.as_dict()["usage"]["cost_usd"] == pytest.approx(0.01)
-    assert execution.groups[0].cost_usd == pytest.approx(0.01)
+    assert execution.as_dict()["usage"]["cost_usd"] is None
+    assert execution.as_dict()["usage"]["known_cost_usd"] == pytest.approx(0.01)
+    assert execution.groups[0].cost_usd is None
+    assert execution.groups[0].known_cost_usd == pytest.approx(0.01)
     assembly = json.loads(next((tmp_path / "runs").rglob("assembly-execution.json")).read_text())
-    assert assembly["usage"]["cost_usd"] == pytest.approx(0.01)
-    assert inspect_provider_call_custody(tmp_path / "runs")["usage"]["cost_usd"] == pytest.approx(
-        0.01
-    )
+    assert assembly["usage"]["cost_usd"] is None
+    assert assembly["usage"]["known_cost_usd"] == pytest.approx(0.01)
+    recovered = inspect_provider_call_custody(tmp_path / "runs")["usage"]
+    assert recovered["cost_usd"] is None
+    assert recovered["known_cost_usd"] == pytest.approx(0.01)
 
 
 def test_load_partial_study_prefix_and_reject_dishonest_completion(tmp_path):

@@ -1,10 +1,14 @@
 # AgentDeck Observability & Event Specification
 
 > Status: Final
-> Version: 2.0.0
-> Last Updated: 2026-05-30
-> Implementation: ⬜ Planned (canonical GameplayEventData v2 + recorder/replay parity)
+> Version: 2.1.0
+> Last Updated: 2026-10-31
+> Implementation: Implemented
 > Audience: Core developers, game authors, spectator authors
+
+[Recording integrity](SPEC-RECORDING-INTEGRITY.md) adds required-Recorder delivery
+diagnostics while preserving spectator isolation, and defines coverage-aware usage
+projections shared by optional spectators and canonical recording.
 
 ---
 
@@ -39,7 +43,7 @@ AgentDeck distinguishes three tiers of events. Ownership indicates which layer e
 | Category | Ownership | Description |
 |----------|-----------|-------------|
 | **Lifecycle** | Framework (`AgentDeck` / `Console`) | Session/run/batch/match boundaries. |
-| **Structural gameplay** | Framework execution flow (e.g., TurnLoop) | Mechanic-agnostic `GAMEPLAY` events emitted once per phase. |
+| **Structural gameplay** | Framework execution flow (e.g., TurnLoop) | Canonical decision and transition facts; multiplicity is defined by the mechanic. |
 | **Domain** | Game author (via helper) | Game-specific signals (e.g., `bid_placed`, `card_drawn`). |
 
 ### 3.1 Lifecycle Events
@@ -105,7 +109,7 @@ These fields enable faithful match replay per SPEC-REPLAY and support A/B testin
 ### 3.2 Structural Gameplay Event
 
 - `EventType.GAMEPLAY` is the canonical mechanic-agnostic decision event.
-- Emitted once per phase by the execution helper (e.g., TurnLoop).
+- Sequential execution emits one combined decision/transition per turn. Simultaneous execution emits one decision GAMEPLAY per completed slot and at most one PHASE_RESOLVED per phase, as specified in `SPEC-GAME-MECHANIC-SIMULTANEOUS`.
 - Payload shape is defined by [SPEC-GAMEPLAY-EVENT-DATA.md](SPEC-GAMEPLAY-EVENT-DATA.md).
 - Games **never** emit `GAMEPLAY` directly; they rely on the mechanic helper.
 
@@ -288,6 +292,7 @@ class EventFactory:
     def turn(
         self,
         *,
+        mechanic: str = "turn_based",
         player: str,
         action: ActionResult,
         state_before: Dict[str, Any],
@@ -297,6 +302,8 @@ class EventFactory:
         """Create the standardized GAMEPLAY event payload for a turn.
 
         Args:
+            mechanic: Effective mechanic slug supplied by MatchRuntime from Game.
+                The default preserves direct turn-based factory callers.
             player: Player who acted
             action: ActionResult from player.decide()
             state_before: Game state before action (will be deep-copied)
@@ -313,7 +320,7 @@ class EventFactory:
             - Emits the canonical v2 payload used by live turn recording
             - Deep copies state_before and state_after (SPEC-GAME-MECHANIC-TURN-BASED EC1)
             - Deep copies action metadata and interaction metadata to prevent mutations
-            - Sets mechanic="turn_based" (SPEC-GAME-MECHANIC-TURN-BASED EC2)
+            - Preserves the supplied non-empty mechanic slug (SPEC-GAMEPLAY-EVENT-DATA)
             - Sets phase_index = turn_context.phase_index (SPEC-GAME-MECHANIC-TURN-BASED EC3)
         """
         metadata = copy.deepcopy(action.metadata) if hasattr(action, "metadata") else {}
@@ -321,7 +328,7 @@ class EventFactory:
             type="gameplay",
             data={
                 "match_id": self._match_id,
-                "mechanic": "turn_based",
+                "mechanic": mechanic,
                 "phase_index": turn_context.phase_index,
                 "player": player,
                 "action": {
@@ -806,3 +813,21 @@ Automated tests should cover:
 
 **Ready for implementation.**  
 This specification supersedes previous drafts and should be kept in sync with the codebase as the source of truth for event emission and observability.
+
+## Joint resolution structural event
+
+`EventType.PHASE_RESOLVED` serializes as `phase_resolved`. It is framework-owned
+structural gameplay, not a custom domain event. The payload in
+`SPEC-GAME-MECHANIC-SIMULTANEOUS` §5 includes mechanic, phase_index, participants,
+decision_ids, skipped_players, state_before, state_after and rng_label. It
+carries no individual player, action, interaction or usage. Every referenced
+slot precedes its resolution. Failed collection or resolution emits no false
+PHASE_RESOLVED. EventBus routes it through ordinary spectator dispatch and
+preserves its phase context.
+
+Framework custody captures the prepared envelope before observer callbacks.
+If a callback raises `KeyboardInterrupt`, delivery of that current envelope
+is attempted for the remaining subscribers before re-raising the original
+interrupt. No subsequent Game decision or resolution is started. Ordinary
+spectator exception isolation is unchanged; this is not a guarantee against
+hard process loss, failed storage, or other `BaseException` subclasses.

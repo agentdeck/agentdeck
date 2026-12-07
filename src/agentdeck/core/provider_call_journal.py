@@ -8,6 +8,7 @@ import json
 import os
 import tempfile
 import threading
+import time
 from pathlib import Path
 from typing import Any, Mapping, Protocol
 
@@ -61,6 +62,7 @@ class ProviderCallJournal(Protocol):
 
 
 class _ProviderCallJournalBase:
+    _lock: threading.RLock
     mode: str
     backend: str
     process_restart_recovery: bool
@@ -79,21 +81,24 @@ class _ProviderCallJournalBase:
         attempt_index: int,
         intent: Mapping[str, Any],
     ) -> None:
-        key = _attempt_key(call_id, attempt_index)
-        if self._read(key) is not None:
-            raise ProviderCallCustodyError(
-                f"Provider attempt already exists in custody: {call_id}/{attempt_index}"
+        with self._lock:
+            key = _attempt_key(call_id, attempt_index)
+            if self._read(key) is not None:
+                raise ProviderCallCustodyError(
+                    f"Provider attempt already exists in custody: {call_id}/{attempt_index}"
+                )
+            self._write(
+                key,
+                {
+                    "schema_version": "0.2",
+                    "call_id": call_id,
+                    "attempt_index": attempt_index,
+                    "state": "intent_committed",
+                    "intent": _json_copy(intent),
+                    "observed_times": {"intent_committed": time.time()},
+                    "timing_basis": "local_transition_before_durable_write_unix_seconds",
+                },
             )
-        self._write(
-            key,
-            {
-                "schema_version": "0.1",
-                "call_id": call_id,
-                "attempt_index": attempt_index,
-                "state": "intent_committed",
-                "intent": _json_copy(intent),
-            },
-        )
 
     def mark_dispatch_started(
         self,
@@ -102,10 +107,12 @@ class _ProviderCallJournalBase:
         attempt_index: int,
         sdk_request: Mapping[str, Any],
     ) -> None:
-        key, entry = self._require(call_id, attempt_index, "intent_committed")
-        entry["state"] = "dispatch_started"
-        entry["dispatch"] = {"sdk_request": _json_copy(sdk_request)}
-        self._write(key, entry)
+        with self._lock:
+            key, entry = self._require(call_id, attempt_index, "intent_committed")
+            entry["state"] = "dispatch_started"
+            entry["dispatch"] = {"sdk_request": _json_copy(sdk_request)}
+            entry.setdefault("observed_times", {})["dispatch_started"] = time.time()
+            self._write(key, entry)
 
     def commit_response(
         self,
@@ -115,13 +122,16 @@ class _ProviderCallJournalBase:
         provider_call: Mapping[str, Any],
         usage_info: Mapping[str, Any],
     ) -> None:
-        key, entry = self._require(call_id, attempt_index, "dispatch_started")
-        entry["state"] = "response_committed"
-        entry["result"] = {
-            "provider_call": _json_copy(provider_call),
-            "usage_info": _json_copy(usage_info),
-        }
-        self._write(key, entry)
+        with self._lock:
+            key, entry = self._require(call_id, attempt_index, "dispatch_started")
+            _validate_returned_identity(entry, provider_call, usage_info)
+            entry["state"] = "response_committed"
+            entry["result"] = {
+                "provider_call": _json_copy(provider_call),
+                "usage_info": _json_copy(usage_info),
+            }
+            entry.setdefault("observed_times", {})["response_committed"] = time.time()
+            self._write(key, entry)
 
     def commit_error(
         self,
@@ -130,21 +140,25 @@ class _ProviderCallJournalBase:
         attempt_index: int,
         error: Mapping[str, Any],
     ) -> None:
-        key = _attempt_key(call_id, attempt_index)
-        entry = self._read(key)
-        if entry is None:
-            raise ProviderCallCustodyError(
-                f"Provider attempt is missing from custody: {call_id}/{attempt_index}"
+        with self._lock:
+            key = _attempt_key(call_id, attempt_index)
+            entry = self._read(key)
+            if entry is None:
+                raise ProviderCallCustodyError(
+                    f"Provider attempt is missing from custody: {call_id}/{attempt_index}"
+                )
+            state = str(entry.get("state"))
+            if state not in {"intent_committed", "dispatch_started"}:
+                raise ProviderCallCustodyError(
+                    f"Cannot record an error after provider attempt state {state!r}"
+                )
+            entry["state"] = "attempt_failed"
+            entry["provider_outcome"] = (
+                "not_dispatched" if state == "intent_committed" else "unknown"
             )
-        state = str(entry.get("state"))
-        if state not in {"intent_committed", "dispatch_started"}:
-            raise ProviderCallCustodyError(
-                f"Cannot record an error after provider attempt state {state!r}"
-            )
-        entry["state"] = "attempt_failed"
-        entry["provider_outcome"] = "not_dispatched" if state == "intent_committed" else "unknown"
-        entry["error"] = _json_copy(error)
-        self._write(key, entry)
+            entry["error"] = _json_copy(error)
+            entry.setdefault("observed_times", {})["attempt_failed"] = time.time()
+            self._write(key, entry)
 
     def _require(
         self, call_id: str, attempt_index: int, expected_state: str
@@ -223,12 +237,60 @@ class FilesystemProviderCallJournal(_ProviderCallJournalBase):
         with self._lock:
             if not path.is_file():
                 return None
-            try:
-                return json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError) as exc:
+            return self._load_entry(path)
+
+    def _load_entry(self, path: Path) -> dict[str, Any]:
+        try:
+            decoded = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(decoded, dict):
+                raise ProviderCallCustodyError("Durable custody entry must be a JSON object")
+            entry = _json_copy(decoded)
+            key = _attempt_key(entry.get("call_id"), entry.get("attempt_index"))
+            if self._path(key) != path:
                 raise ProviderCallCustodyError(
-                    f"Cannot read durable provider-call custody entry: {exc}"
-                ) from exc
+                    "Durable custody entry identity does not match its file"
+                )
+            if entry.get("schema_version") not in {"0.1", "0.2"} or entry.get("state") not in {
+                "intent_committed",
+                "dispatch_started",
+                "response_committed",
+                "attempt_failed",
+            }:
+                raise ProviderCallCustodyError("Unsupported durable custody entry schema or state")
+            if not isinstance(entry.get("intent"), dict):
+                raise ProviderCallCustodyError("Durable custody entry is missing its intent")
+            if entry["state"] in {"dispatch_started", "response_committed"} and not isinstance(
+                entry.get("dispatch"), dict
+            ):
+                raise ProviderCallCustodyError("Durable custody entry is missing its dispatch")
+            if entry["state"] == "response_committed" and not isinstance(entry.get("result"), dict):
+                raise ProviderCallCustodyError("Durable custody entry is missing its result")
+            if entry["state"] in {"dispatch_started", "response_committed"} and not isinstance(
+                entry["dispatch"].get("sdk_request"), dict
+            ):
+                raise ProviderCallCustodyError("Durable custody entry is missing its SDK request")
+            if entry["state"] == "response_committed":
+                _validate_returned_identity(
+                    entry, entry["result"].get("provider_call"), entry["result"].get("usage_info")
+                )
+            if entry["state"] == "attempt_failed":
+                expected_outcome = "unknown" if "dispatch" in entry else "not_dispatched"
+                if entry.get("provider_outcome") != expected_outcome or not isinstance(
+                    entry.get("error"), dict
+                ):
+                    raise ProviderCallCustodyError("Durable custody failure facts are inconsistent")
+                if "dispatch" in entry and (
+                    not isinstance(entry["dispatch"], dict)
+                    or not isinstance(entry["dispatch"].get("sdk_request"), dict)
+                ):
+                    raise ProviderCallCustodyError(
+                        "Durable custody failure is missing its SDK request"
+                    )
+            return entry
+        except (OSError, UnicodeError, ValueError) as exc:
+            raise ProviderCallCustodyError(
+                f"Cannot read durable provider-call custody entry: {exc}"
+            ) from exc
 
     def _write(self, key: str, entry: Mapping[str, Any]) -> None:
         path = self._path(key)
@@ -242,6 +304,7 @@ class FilesystemProviderCallJournal(_ProviderCallJournalBase):
                     delete=False,
                     dir=self.directory,
                 ) as handle:
+                    temp_path = Path(handle.name)
                     json.dump(
                         value,
                         handle,
@@ -252,7 +315,6 @@ class FilesystemProviderCallJournal(_ProviderCallJournalBase):
                     )
                     handle.flush()
                     os.fsync(handle.fileno())
-                    temp_path = Path(handle.name)
                 os.replace(temp_path, path)
                 temp_path = None
                 _sync_directory(self.directory)
@@ -271,12 +333,7 @@ class FilesystemProviderCallJournal(_ProviderCallJournalBase):
         values: list[dict[str, Any]] = []
         with self._lock:
             for path in sorted(self.directory.glob("attempt_*.json")):
-                try:
-                    values.append(json.loads(path.read_text(encoding="utf-8")))
-                except (OSError, json.JSONDecodeError) as exc:
-                    raise ProviderCallCustodyError(
-                        f"Cannot inspect durable provider-call custody: {exc}"
-                    ) from exc
+                values.append(self._load_entry(path))
         return tuple(sorted(values, key=_entry_sort_key))
 
 
@@ -313,7 +370,7 @@ def validate_provider_call_journal(
         )
 
 
-def _attempt_key(call_id: str, attempt_index: int) -> str:
+def _attempt_key(call_id: Any, attempt_index: Any) -> str:
     if not isinstance(call_id, str) or not call_id:
         raise ProviderCallCustodyError("Provider attempt requires a non-empty call_id")
     if isinstance(attempt_index, bool) or not isinstance(attempt_index, int):
@@ -321,6 +378,21 @@ def _attempt_key(call_id: str, attempt_index: int) -> str:
     if attempt_index < 1:
         raise ProviderCallCustodyError("Provider attempt index must be a positive integer")
     return f"{call_id}:{attempt_index}"
+
+
+def _validate_returned_identity(entry, provider_call, usage_info) -> None:
+    """Apply the same no-substitution boundary on commit and process recovery."""
+    if not isinstance(provider_call, Mapping) or not isinstance(usage_info, Mapping):
+        raise ProviderCallCustodyError("Returned response and usage must be JSON objects")
+    if provider_call.get("call_id") != entry["call_id"] or (
+        "call_id" in usage_info and usage_info["call_id"] != entry["call_id"]
+    ):
+        raise ProviderCallCustodyError("Returned response has a different call identity")
+    for field in ("player", "phase", "match_id", "turn_number"):
+        if field in provider_call and provider_call[field] != entry["intent"].get(field):
+            raise ProviderCallCustodyError(f"Returned response has a different {field} identity")
+    if provider_call.get("sdk_request") != entry["dispatch"]["sdk_request"]:
+        raise ProviderCallCustodyError("Returned response has a different SDK request")
 
 
 def _json_copy(value: Mapping[str, Any]) -> dict[str, Any]:

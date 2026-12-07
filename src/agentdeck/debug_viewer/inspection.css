@@ -1,0 +1,263 @@
+.mobile-sheet[aria-hidden="true"] {
+  visibility: hidden;
+}
+.debug-viewer [hidden] {
+  display: none !important;
+}
+.debug-section-nav {
+  display: flex;
+  gap: 16px;
+  flex-wrap: wrap;
+  margin-top: 24px;
+}
+.debug-section-nav a {
+  color: var(--debug-blue-accent);
+  font-size: 16px;
+  text-decoration: underline;
+}
+.debug-viewer section,
+.debug-viewer details {
+  scroll-margin-top: 18px;
+}
+.debug-table-wrap {
+  overflow: auto;
+  max-height: 460px;
+  margin: 18px 0;
+  border: 1px solid var(--debug-blue-border-soft);
+  border-radius: 9px;
+}
+.debug-table-wrap table {
+  border-collapse: collapse;
+  width: 100%;
+  font-size: 14px;
+  text-align: left;
+}
+.debug-table-wrap th,
+.debug-table-wrap td {
+  padding: 15px;
+  line-height: 1.5;
+  vertical-align: top;
+  border-bottom: 1px solid var(--debug-blue-border-soft);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.debug-table-wrap thead th {
+  position: sticky;
+  top: 0;
+  background: var(--debug-blue-surface-2);
+  z-index: 1;
+  color: var(--debug-blue-text);
+  overflow-wrap: normal;
+}
+#debug-event-index th:first-child,
+#debug-event-index td:first-child { min-width: 160px; }
+#debug-event-index th:nth-child(2),
+#debug-event-index td:nth-child(2) { min-width: 64px; }
+.debug-table-wrap tbody th {
+  font-weight: 500;
+  color: var(--debug-blue-muted);
+}
+.debug-table-wrap small {
+  display: block;
+  margin-top: 5px;
+  color: var(--debug-blue-muted);
+}
+.debug-table-wrap .selected {
+  background: #1b2841;
+  box-shadow: none;
+}
+.debug-table-wrap .selected td:first-child {
+  background-image: linear-gradient(180deg, var(--debug-brand-blue), var(--debug-brand-violet));
+  background-size: 3px 100%;
+  background-repeat: no-repeat;
+}
+.debug-table-wrap .selected button {
+  font-weight: 650;
+}
+.debug-table-wrap .config-difference {
+  background: #172b3d;
+}
+.debug-tag {
+  display: inline-block;
+  color: var(--debug-blue-accent);
+  font-size: 13px;
+}
+.debug-index-tools {
+  display: flex;
+  gap: 12px;
+  align-items: end;
+  flex-wrap: wrap;
+}
+.debug-index-tools label {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  color: var(--debug-blue-muted);
+}
+.debug-index-tools input {
+  background: var(--debug-blue-bg);
+  border: 1px solid var(--debug-blue-border-soft);
+  color: var(--debug-blue-text);
+  padding: 10px 12px;
+  font: inherit;
+  border-radius: 7px;
+}
+.debug-index-tools button,
+.debug-table-wrap button {
+  font: 650 16px/normal var(--debug-font-ui);
+  border: 0;
+  border-radius: 7px;
+  background: #1d344e;
+  color: #b7e9ff;
+  padding: 10px 16px;
+  cursor: pointer;
+  text-align: left;
+}
+.debug-table-wrap button[data-debug-status="success"] { color: var(--debug-success); }
+.debug-table-wrap button[data-debug-status="error"] { color: var(--debug-error); }
+.debug-table-wrap button:focus-visible,
+.debug-index-tools input:focus-visible,
+.debug-index-tools button:focus-visible,
+.debug-section-nav a:focus-visible {
+  outline: 2px solid var(--debug-blue-accent);
+  outline-offset: 2px;
+}
+.debug-chain {
+  font: 16px/1.65 var(--debug-font-ui);
+  color: var(--debug-blue-muted);
+  margin: 24px 0;
+}
+.debug-state-comparison pre {
+  max-height: 320px;
+  overflow: auto;
+}
+#debug-participants > summary {
+  cursor: pointer;
+  font-size: 25px;
+  color: var(--debug-blue-text);
+  padding: 0;
+  font-weight: 700;
+  line-height: normal;
+}
+#debug-game pre {
+  max-height: 340px;
+  overflow: auto;
+  white-space: pre-wrap;
+}
+#debug-game .debug-readable-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 6px;
+  padding: 0;
+  margin: 0;
+  list-style: none;
+}
+#debug-game .debug-readable-list > li {
+  max-width: 100%;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+#debug-game .debug-readable-list:not(.debug-readable-list-structured) > li + li::before {
+  content: "·";
+  margin-right: 6px;
+}
+#debug-game .debug-readable-list-structured {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+}
+#debug-game .debug-readable-object {
+  margin: 0;
+  min-width: 0;
+}
+#debug-game .debug-readable-object > div {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 8px;
+  padding: 7px 0;
+  border-bottom: 1px solid var(--debug-blue-border-soft);
+}
+#debug-game .debug-readable-object dt,
+#debug-game .debug-readable-object dd {
+  min-width: 0;
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+#debug-game .debug-readable-object code {
+  font: inherit;
+}
+#debug-game .debug-readable-object .debug-readable-object > div {
+  grid-template-columns: minmax(0, 1fr);
+  padding-left: 8px;
+  border-left: 1px solid var(--debug-blue-border-soft);
+}
+#debug-game .debug-readable-text {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+#debug-game .debug-readable-empty {
+  color: inherit;
+}
+#debug-game .debug-readable-source {
+  display: block;
+  color: var(--debug-blue-muted);
+  font-size: 13px;
+  margin-top: 4px;
+}
+#debug-selected-event pre {
+  max-height: 620px;
+  overflow: auto;
+}
+.debug-extra ul {
+  padding-left: 20px;
+}
+.debug-upload {
+  max-width: 1140px;
+  margin: 20px auto;
+  color: var(--debug-blue-text);
+  background: #121e30;
+  padding: 20px;
+}
+.debug-upload pre {
+  max-height: 500px;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.debug-upload button {
+  padding: 10px;
+  cursor: pointer;
+}
+@media (max-width: 600px) {
+  .debug-table-wrap table {
+    min-width: 580px;
+  }
+  .debug-table-wrap {
+    max-height: 360px;
+  }
+  .debug-index-tools button {
+    min-height: 42px;
+  }
+  .debug-state-comparison pre {
+    max-height: 230px;
+  }
+  .debug-section-nav {
+    gap: 12px;
+  }
+  .debug-section-nav a {
+    padding: 5px 0;
+  }
+}
+
+.debug-extra-player h5 { font-size: 13px; margin: 14px 0 8px; }
+.match-value { overflow-wrap: anywhere; user-select: text; }
+.debug-readable-text { white-space: pre-wrap; }
+
+.debug-table-wrap button {
+  font: inherit;
+  color: var(--debug-blue-accent);
+  background: transparent;
+  padding: 4px 0;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  overflow-wrap: normal;
+}

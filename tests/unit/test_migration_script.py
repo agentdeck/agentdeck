@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import copy
 import sys
 from pathlib import Path
 
@@ -15,6 +16,85 @@ from scripts.migrate_agentic_edge_records_v2 import (  # noqa: E402
     assert_canonical_v2,
     migrate_match_payload,
 )
+
+
+def test_migration_preserves_explicit_empty_prompt_and_response():
+    source = copy.deepcopy(MINIMAL_V1_RECORD)
+    event = source["events"][0]
+    event["data"]["prompt"] = {"prompt_text": "", "response_text": "", "usage_info": {}}
+    result = migrate_match_payload(source)
+    interaction = result["events"][0]["data"]["interaction"]
+    assert interaction["prompt_text"] == ""
+    assert interaction["response_text"] == ""
+    assert interaction["usage_info"] == {}
+
+
+def test_migration_retires_turn_alias_in_lifecycle_event():
+    source = copy.deepcopy(MINIMAL_V1_RECORD)
+    source["events"].append(
+        {"type": "player_conclusion", "data": {"player": "A", "turn_index": 2}, "context": {}}
+    )
+    result = migrate_match_payload(source)
+    assert "turn_index" not in result["events"][-1]["data"]
+    assert_canonical_v2(result, Path("memory.json"))
+
+
+def test_output_dir_cannot_overwrite_a_source_without_write_flag(tmp_path, monkeypatch):
+    from scripts.migrate_agentic_edge_records_v2 import main
+
+    source = tmp_path / "match_1.json"
+    _write_record(source, MINIMAL_V1_RECORD)
+    before = source.read_bytes()
+    monkeypatch.setattr(sys, "argv", ["migrate", str(source), "--output-dir", str(tmp_path)])
+    assert main() != 0
+    assert source.read_bytes() == before
+
+
+@pytest.mark.parametrize("alias_kind", ["symlink", "hardlink"])
+def test_output_dir_cannot_follow_alias_to_source(tmp_path, monkeypatch, alias_kind):
+    from scripts.migrate_agentic_edge_records_v2 import main
+
+    source = tmp_path / "match_1.json"
+    _write_record(source, MINIMAL_V1_RECORD)
+    before = source.read_bytes()
+    output = tmp_path / "derived"
+    output.mkdir()
+    alias = output / source.name
+    if alias_kind == "hardlink":
+        alias.hardlink_to(source)
+    else:
+        try:
+            alias.symlink_to(source)
+        except OSError as exc:
+            if getattr(exc, "winerror", None) == 1314:
+                pytest.skip("Windows host does not grant symbolic-link creation")
+            raise
+    monkeypatch.setattr(sys, "argv", ["migrate", str(source), "--output-dir", str(output)])
+    assert main() != 0
+    assert source.read_bytes() == before
+
+
+def test_invalid_record_does_not_prevent_remaining_records_from_validation(
+    tmp_path, monkeypatch, capsys
+):
+    from scripts.migrate_agentic_edge_records_v2 import main
+
+    bad, good = tmp_path / "match_bad.json", tmp_path / "match_good.json"
+    malformed = copy.deepcopy(MINIMAL_V1_RECORD)
+    malformed["events"][0]["data"].pop("action")
+    malformed["schema_version"] = "2.0"
+    _write_record(bad, malformed)
+    _write_record(good, MINIMAL_V1_RECORD)
+    monkeypatch.setattr(sys, "argv", ["migrate", str(bad), str(good)])
+    assert main() != 0
+    assert "1 records migrated" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("event", [None, {"type": "gameplay", "data": []}])
+def test_current_schema_validator_rejects_invalid_event_shapes(event):
+    with pytest.raises(AssertionError):
+        assert_canonical_v2({"schema_version": "2.0", "events": [event]}, Path("bad.json"))
+
 
 MINIMAL_V1_RECORD = {
     "schema_version": "1.3",
@@ -129,14 +209,14 @@ def test_original_unchanged(tmp_path):
 # ---------------------------------------------------------------------------
 
 
-def _run_script(args: list[str]) -> tuple[int, str, str]:
+def _run_script(args: list[str], *, cwd: Path = REPO_ROOT) -> tuple[int, str, str]:
     import subprocess
 
     result = subprocess.run(
         [sys.executable, str(REPO_ROOT / "scripts/migrate_agentic_edge_records_v2.py")] + args,
         capture_output=True,
         text=True,
-        cwd=str(REPO_ROOT),
+        cwd=str(cwd),
     )
     return result.returncode, result.stdout, result.stderr
 
@@ -205,18 +285,17 @@ def test_source_artifact_is_absolute_for_relative_input(tmp_path):
     source = tmp_path / "match_001.json"
     _write_record(source, MINIMAL_V1_RECORD)
 
-    # Pass a path relative to cwd — the script runs from REPO_ROOT
-    import os
-
-    rel_path = os.path.relpath(str(source), str(REPO_ROOT))
+    # The caller's cwd may be on a different Windows drive from the script.
+    # Keep the input relative to that caller, never relative across volumes.
     out_dir = tmp_path / "derived"
 
-    rc, stdout, _ = _run_script([rel_path, "--output-dir", str(out_dir)])
+    rc, stdout, _ = _run_script([source.name, "--output-dir", str(out_dir)], cwd=tmp_path)
     assert rc == 0, stdout
 
     derived = _read_record(out_dir / "match_001.json")
     artifact = derived["migration_provenance"]["source_artifact"]
     assert Path(artifact).is_absolute(), f"source_artifact must be absolute, got: {artifact!r}"
+    assert Path(artifact) == source.resolve()
 
 
 def test_output_dir_collision_is_refused(tmp_path):

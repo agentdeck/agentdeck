@@ -482,7 +482,7 @@ Result: a human-readable conclusion that remains navigable to execution truth.
 
 ## Runtime and package dependencies
 
-The base package requires Python 3.10+ and PyYAML. The Research arc itself adds
+The base package requires Python 3.11+ and PyYAML. The Research arc itself adds
 no mandatory NumPy, SciPy, Statsmodels, Matplotlib, notebook, database, or LLM
 SDK dependency.
 

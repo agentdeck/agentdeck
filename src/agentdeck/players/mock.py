@@ -3,6 +3,7 @@
 from typing import List, Optional
 
 from ..core.base.player import Player
+from ..utils.outcome import outcome_label
 
 
 class MockPlayer(Player):
@@ -24,7 +25,6 @@ class MockPlayer(Player):
 
             controller = ActionOnlyController()
 
-        kwargs.setdefault("model", "mock")
         super().__init__(name, controller=controller, **kwargs)
         self.actions = actions or ["ATTACK"]
         self.action_index = 0
@@ -35,7 +35,9 @@ class MockPlayer(Player):
             return "OK"
 
         # Backward-compatible fallback for direct unit calls without lifecycle state.
-        if "You are playing" in prompt or "game_name" in prompt.lower():
+        if getattr(self, "_active_phase", None) is None and (
+            "You are playing" in prompt or "game_name" in prompt.lower()
+        ):
             return "OK"  # Valid handshake response
 
         # Turn phase: return cycled action
@@ -96,18 +98,23 @@ class MockPlayer(Player):
     def _format_outcome(self, result) -> str:
         """Helper to generate human-readable outcome string."""
         if result.winner is None:
-            return "Draw"
+            return outcome_label(result.winner, result.metadata)
         if result.winner == self.name:
             return f"You ({self.name}) won the match."
         return f"{result.winner} won the match."
 
     def get_summary(self):
         """Return configuration summary for logging."""
-        return {
-            "name": self.name,
-            "type": "MockPlayer",
-            "model": self.model,
-            "actions": self.actions,
-            "controller": self.controller.__class__.__name__,
-            "renderer": self.renderer.__class__.__name__,
-        }
+        summary = super().get_summary()
+        summary["actions"] = list(self.actions)
+        return summary
+
+    def describe(self):
+        description = super().describe()
+        description["config"]["actions"] = list(self.actions)
+        description["actions"] = list(self.actions)
+        return description
+
+    def reset_conversation(self):
+        super().reset_conversation()
+        self.action_index = 0

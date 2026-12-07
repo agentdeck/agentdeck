@@ -9,6 +9,8 @@ Tests verify SPEC-SPECTATOR v1.0.0 invariants:
 
 from unittest.mock import MagicMock, Mock
 
+import pytest
+
 from agentdeck.core.types import (
     ActionResult,
     Event,
@@ -505,13 +507,22 @@ class TestTokenUsageTracker:
         """on_batch_end() logs summary when calls exist."""
         logger = MagicMock()
         tracker = TokenUsageTracker(logger=logger)
-        tracker.total_calls = 5
-        tracker.total_tokens = 1000
-        tracker.total_cost = 0.01
+        tracker.on_gameplay(
+            make_event(
+                "gameplay",
+                {
+                    "player": "Alice",
+                    "interaction": {"usage_info": {"call_id": "observed-without-usage"}},
+                },
+            )
+        )
 
         tracker.on_batch_end(batch_id="test-batch-123", results=[])
 
         assert logger.info.called
+        output = "\n".join(str(call.args[0]) for call in logger.info.call_args_list)
+        assert "Observed logical API calls: 1" in output
+        assert "Token coverage complete: False" in output
 
     def test_on_batch_end_skips_when_no_calls(self):
         """on_batch_end() skips logging when no calls tracked."""
@@ -525,27 +536,35 @@ class TestTokenUsageTracker:
     def test_get_summary_structure(self):
         """get_summary() returns properly structured data."""
         tracker = TokenUsageTracker()
-        tracker.total_calls = 10
-        tracker.total_prompt_tokens = 800
-        tracker.total_completion_tokens = 200
-        tracker.total_tokens = 1000
-        tracker.total_cost = 0.01
-
-        tracker.player_tokens["Alice"]["calls"] = 5
-        tracker.player_tokens["Alice"]["total_tokens"] = 500
-        tracker.player_costs["Alice"] = 0.005
-
-        tracker.model_usage["gpt-4"]["calls"] = 10
-        tracker.model_usage["gpt-4"]["tokens"] = 1000
-        tracker.model_usage["gpt-4"]["cost"] = 0.01
+        for index in range(10):
+            tracker.on_gameplay(
+                make_event(
+                    "gameplay",
+                    {
+                        "player": "Alice" if index < 5 else "Bob",
+                        "interaction": {
+                            "usage_info": {
+                                "call_id": f"call-{index}",
+                                "prompt_tokens": 80,
+                                "completion_tokens": 20,
+                                "tokens": 100,
+                                "cost": 0.001,
+                                "model": "gpt-4",
+                            }
+                        },
+                    },
+                )
+            )
 
         summary = tracker.get_summary()
 
         assert summary["total"]["calls"] == 10
         assert summary["total"]["total_tokens"] == 1000
-        assert summary["total"]["cost"] == 0.01
+        assert summary["total"]["cost"] == pytest.approx(0.01)
         assert "Alice" in summary["per_player"]
         assert "gpt-4" in summary["per_model"]
+        # Legacy numeric observations alone do not certify pricing completeness.
+        assert summary["coverage"]["cost"]["complete"] is False
 
     def test_reasoning_usage_summary_is_coverage_aware_by_provider_model(self):
         tracker = TokenUsageTracker()

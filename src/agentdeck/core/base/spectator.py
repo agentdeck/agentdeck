@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 from ..types import Event, EventContext, LogLevel, MatchResult, SpectatorContext
+
+if TYPE_CHECKING:
+    from .game import Game
+    from .player import Player
 
 
 class Spectator:
@@ -75,7 +79,7 @@ class Spectator:
         self,
         game: "Game",
         players: List["Player"],
-        match_id: str = None,
+        match_id: Optional[str] = None,
         context: Optional[EventContext] = None,
         **kwargs: Any,
     ):

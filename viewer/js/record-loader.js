@@ -24,10 +24,15 @@ const RecordLoader = {
    */
   validate(json) {
     const errors = [];
+    if (!json || typeof json !== 'object' || Array.isArray(json)) {
+      return { valid: false, errors: ['Invalid record: expected a JSON object'] };
+    }
 
     // Check required top-level fields
     if (!json.schema_version) {
       errors.push('Missing required field: schema_version');
+    } else if (typeof json.schema_version !== 'string' || !/^\d+\.\d+(?:\.\d+)*$/.test(json.schema_version)) {
+      errors.push('Unsupported schema version: expected a dotted numeric string');
     } else if (this._compareVersions(json.schema_version, this.MIN_SCHEMA_VERSION) < 0) {
       errors.push(`Unsupported schema version: ${json.schema_version}. Requires ${this.MIN_SCHEMA_VERSION}+`);
     } else if (this._compareVersions(json.schema_version, this.MAX_SCHEMA_VERSION) >= 0) {

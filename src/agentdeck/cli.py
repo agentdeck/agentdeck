@@ -8,7 +8,7 @@ import sys
 from collections.abc import Sequence
 from contextlib import redirect_stdout
 from contextvars import ContextVar
-from typing import Any, TextIO
+from typing import Any, NoReturn, TextIO
 
 from .research import (
     PreparedStudy,
@@ -30,11 +30,61 @@ _TRUSTED_SOURCE_WARNING = "Assembly preparation executed trusted authored Python
 _JSON_OUTPUT: ContextVar[TextIO | None] = ContextVar("agentdeck_cli_json_output", default=None)
 
 
+class _ArgumentError(ValueError):
+    pass
+
+
+class _ArgumentParser(argparse.ArgumentParser):
+    def error(self, message: str) -> NoReturn:
+        raise _ArgumentError(message)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Run the AgentDeck CLI and return a stable process exit code."""
 
     parser = _parser()
-    args = parser.parse_args(argv)
+    arguments = list(sys.argv[1:] if argv is None else argv)
+    try:
+        args = parser.parse_args(arguments)
+    except _ArgumentError as exc:
+        study_command = arguments[1] if len(arguments) > 1 and arguments[0] == "study" else None
+        if study_command is None:
+            parser.print_usage(sys.stderr)
+            sys.stderr.write(f"agentdeck: error: {exc}\n")
+            return 2
+        message = str(exc)
+        code = 2
+        if study_command == "run":
+            if any(option in message for option in ("--phase", "--group", "--all", "--approve")):
+                code = 3
+            elif "--output-root" in message:
+                code = 4
+        return _render_envelope(
+            command=f"study.{study_command}",
+            ok=False,
+            study_id=None,
+            plan_sha256=None,
+            data={},
+            diagnostics=[
+                StudyDiagnostic("study.arguments", "error", "arguments", message).as_dict()
+            ],
+            json_mode="--json" in arguments,
+            exit_code=code,
+        )
+    if args.command in ("docs", "doctor"):
+        from .documentation import execute_cli
+
+        return execute_cli(args)
+    if args.command == "debug":
+        from .debug_viewer import export_debug
+
+        try:
+            result = export_debug(args.records, args.output)
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            sys.stderr.write(f"agentdeck debug export: {exc}\n")
+            return 2
+        print(json.dumps(result))
+        return 0
     if args.json:
         token = _JSON_OUTPUT.set(sys.stdout)
         try:
@@ -93,8 +143,20 @@ def _execute(args: argparse.Namespace) -> int:
 
 
 def _parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="agentdeck")
+    parser = _ArgumentParser(prog="agentdeck")
     commands = parser.add_subparsers(dest="command", required=True)
+    from .documentation import configure_parser
+
+    configure_parser(commands)
+    debug = commands.add_parser("debug", help="inspect completed Records offline")
+    debug_commands = debug.add_subparsers(dest="debug_command", required=True)
+    export = debug_commands.add_parser(
+        "export",
+        help="export complete Records into one self-contained HTML",
+        description="Read-only export. HTML includes complete Records, contexts and responses.",
+    )
+    export.add_argument("records", nargs="+", help="completed Recorder v2 JSON files")
+    export.add_argument("--output", required=True, help="destination HTML, distinct from inputs")
     study = commands.add_parser(
         "study",
         help="inspect, execute, analyze, and report behavioral Studies",
@@ -104,7 +166,11 @@ def _parser() -> argparse.ArgumentParser:
         ("inspect", "inspect a complete content-addressed Study plan"),
         ("validate", "validate a Study before execution"),
     ):
-        command = study_commands.add_parser(name, help=help_text)
+        command = study_commands.add_parser(
+            name,
+            help=help_text,
+            description="AgentDeck constructs no Players or provider calls; preparation executes trusted authored Python.",
+        )
         command.add_argument("study", help="Study package directory or study.yaml")
         command.add_argument("--json", action="store_true", help="emit one JSON document")
     run = study_commands.add_parser("run", help="execute an explicitly approved Study scope")
@@ -187,6 +253,24 @@ def _run_study(args: argparse.Namespace, prepared: PreparedStudy, command: str) 
             json_mode=args.json,
             exit_code=3,
         )
+    selected_groups = [
+        group for group in prepared.execution_groups if group.id in selection.execution_group_ids
+    ]
+    selected_matches = sum(group.prepared_assembly.total_matches for group in selected_groups)
+    output = sys.stderr if args.json else sys.stdout
+    print(
+        f"Selected scope: {', '.join(selection.execution_group_ids)}; matches={selected_matches}",
+        file=output,
+    )
+    for group in selected_groups:
+        providers = (
+            ", ".join(
+                f"{item['provider']}:{item['model']}"
+                for item in group.prepared_assembly.provider_requirements
+            )
+            or "none declared"
+        )
+        print(f"  {group.id}: phase={group.phase}; providers/models={providers}", file=output)
     try:
         execution = execute_prepared_study(
             args.study,
@@ -215,7 +299,30 @@ def _run_study(args: argparse.Namespace, prepared: PreparedStudy, command: str) 
             data=data,
             diagnostics=[diagnostic.as_dict()],
             json_mode=args.json,
-            exit_code=5,
+            exit_code=5 if exc.execution is not None else 4,
+        )
+    except StudyValidationError as exc:
+        return _render_failure(command, exc, json_mode=args.json)
+    except ValueError as exc:
+        from .research.execution import _StudyOutputError
+
+        is_output = isinstance(exc, _StudyOutputError)
+        return _render_envelope(
+            command=command,
+            ok=False,
+            study_id=prepared.definition.id,
+            plan_sha256=prepared.plan_sha256,
+            data={},
+            diagnostics=[
+                StudyDiagnostic(
+                    "study.output" if is_output else "study.identity",
+                    "error",
+                    "--output-root" if is_output else "plan",
+                    str(exc),
+                ).as_dict()
+            ],
+            json_mode=args.json,
+            exit_code=4 if is_output else 3,
         )
     except (OSError, FileExistsError) as exc:
         diagnostic = StudyDiagnostic(
@@ -385,6 +492,21 @@ def _summary(prepared: PreparedStudy) -> dict[str, Any]:
                     "name": run["name"],
                     "matches": run["matches"],
                     "players": [player["kwargs"]["name"] for player in run["players"]],
+                    "limits": {
+                        "concurrency": run["session"]["concurrency"],
+                        "max_turns": run["session"]["max_turns"],
+                        "players": [
+                            {
+                                "name": player["kwargs"]["name"],
+                                "provider": player.get("provider"),
+                                "model": player.get("model"),
+                                "max_tokens": player["kwargs"].get("max_tokens"),
+                                "max_retries": player["kwargs"].get("max_retries"),
+                                "retry_delay": player["kwargs"].get("retry_delay"),
+                            }
+                            for player in run["players"]
+                        ],
+                    },
                 }
             )
         groups.append(
@@ -422,6 +544,7 @@ def _summary(prepared: PreparedStudy) -> dict[str, Any]:
         "known_limits": [
             "Inspection validates execution structure, identity, and portability; not scientific validity.",
             "Cost and provider-call estimates are unavailable before execution.",
+            "Undeclared Player token/retry limits are unknown; null does not mean unlimited or zero.",
             "Assembly preparation executes trusted authored Python.",
         ],
     }
@@ -499,6 +622,17 @@ def _render_human(command: str, prepared: PreparedStudy, data: dict[str, Any]) -
         for run in group["assembly_runs"]:
             players = ", ".join(run["players"])
             print(f"      run={run['name']} matches={run['matches']} players={players}")
+            limits = run["limits"]
+            print(f"        concurrency={limits['concurrency']} max_turns={limits['max_turns']}")
+            for player in limits["players"]:
+                retries = player["max_retries"]
+                tokens = player["max_tokens"]
+                delay = player["retry_delay"]
+                print(
+                    f"        {player['name']}: max_tokens={tokens if tokens is not None else 'unknown'} "
+                    f"max_retries={retries if retries is not None else 'unknown'} "
+                    f"retry_delay={delay if delay is not None else 'unknown'}"
+                )
     print("Cells and Conditions:")
     for condition in definition.conditions:
         print(f"  - condition {condition.id}: {condition.description}")

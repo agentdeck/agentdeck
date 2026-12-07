@@ -571,9 +571,11 @@ class TestHandshakeMetadata:
         assert gameplay_events[1]["timestamp"] == turn2_ts
         assert (gameplay_events[1]["timestamp"] - gameplay_events[0]["timestamp"]) == 15.0
 
-        # Keep real per-turn durations from turn_context.
-        assert gameplay_events[0]["duration"] == 1.25
-        assert gameplay_events[1]["duration"] == 2.5
+        # PP4 preserves the envelope and turn measurements independently.
+        assert gameplay_events[0]["duration"] == 0.1
+        assert gameplay_events[1]["duration"] == 0.1
+        assert gameplay_events[0]["data"]["turn_context"]["duration"] == 1.25
+        assert gameplay_events[1]["data"]["turn_context"]["duration"] == 2.5
 
         # Turn context carries concrete turn numbers.
         assert gameplay_events[0]["data"]["turn_context"]["turn_number"] == 1
@@ -717,14 +719,18 @@ class TestMatchCostAndIds:
         with open(temp_recorder_dir / "match_001.json") as f:
             match_data = json.load(f)
 
-        assert match_data["api_usage_summary"] == {
+        summary = match_data["api_usage_summary"].copy()
+        coverage = summary.pop("coverage")
+        assert not coverage["cost"]["complete"]  # legacy fixture has no price coverage
+        assert summary == {
             "total_calls": 3,
             "total_tokens": 65,
             "total_prompt_tokens": 43,
             "total_completion_tokens": 22,
             "total_cost": 0.00045,
-            "average_latency_ms": 0.0,
-            "total_latency_ms": 0.0,
+            "known_total_cost": 0.00045,
+            "average_latency_ms": None,
+            "total_latency_ms": None,
             "models_used": {"gpt-4o-mini": 3},
         }
 

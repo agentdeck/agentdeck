@@ -1,8 +1,0 @@
-schema_version: 1
-measures:
-  - id: hidden-signal-inspection
-    implementation:
-      entrypoint: measures.py:inspection_measure
-      artifacts: []
-    parameters: {}
-    material_distributions: []

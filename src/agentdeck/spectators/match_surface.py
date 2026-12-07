@@ -66,8 +66,15 @@ class JsonArtifactSink:
     def finish(self, document: Dict[str, Any]) -> None:
         self.output_dir.mkdir(parents=True, exist_ok=True)
         match_id = str((document.get("match") or {}).get("match_id") or "match")
+        if match_id in {".", ".."} or any(
+            char in '/\\<>:"|?*' or ord(char) < 32 for char in match_id
+        ):
+            raise ValueError("match_id must be a filename, not a path")
         target = self.output_dir / f"{match_id}.json"
-        payload = json.dumps(document, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
+        payload = (
+            json.dumps(document, indent=2, sort_keys=True, ensure_ascii=False, allow_nan=False)
+            + "\n"
+        )
 
         fd, tmp_name = tempfile.mkstemp(
             prefix=f".{target.name}.", suffix=".tmp", dir=str(self.output_dir)
@@ -103,9 +110,15 @@ class MatchSurfaceProjector(Spectator):
         self.diagnostics: List[Dict[str, Any]] = []
         self.document: Optional[Dict[str, Any]] = None
         self.frames: List[Dict[str, Any]] = []
+        self.resolutions: List[Dict[str, Any]] = []
         self.markers: List[Dict[str, Any]] = []
         self.handshakes: List[Dict[str, Any]] = []
         self.conclusions: List[Dict[str, Any]] = []
+        self._provisional = False
+        self._redaction_failed = False
+        from ..core.usage import UsageAccumulator
+
+        self.accounting = UsageAccumulator()
 
     def on_match_start(
         self,
@@ -119,29 +132,40 @@ class MatchSurfaceProjector(Spectator):
         match_id = match_id or (context or {}).get("match_id") or "unknown_match"
         if (
             self.document is not None
+            and self._provisional
             and (self.document.get("source") or {}).get("match_id") == match_id
         ):
-            # Replay emits Handshake events before MATCH_START. Those events
-            # create a provisional document; enrich it here instead of
-            # resetting the lifecycle data that is already part of the match.
+            # A caller may supply lifecycle events before the match envelope.
+            # Enrich that provisional document, but never reuse a completed one.
             match = self.document["match"]
             match["game"] = (
                 game
                 if isinstance(game, str)
                 else (game.__class__.__name__ if game is not None else kwargs.get("game"))
             )
-            if players:
+            if "player_summaries" in kwargs:
+                self.document["players"] = copy.deepcopy(kwargs["player_summaries"])
+            elif players:
                 self.document["players"] = [self._player_summary(player) for player in players]
             provenance = kwargs.get("provenance")
             if provenance is not None:
                 self.document["source"]["provenance"] = copy.deepcopy(provenance)
+            if "seed" in kwargs:
+                match["seed"] = kwargs["seed"]
+            self._provisional = False
             self._emit_sink("start", self.document)
             return
         self.frames = []
+        self.resolutions = []
         self.markers = []
         self.handshakes = []
         self.conclusions = []
         self.diagnostics = []
+        self._provisional = False
+        self._redaction_failed = False
+        from ..core.usage import UsageAccumulator
+
+        self.accounting = UsageAccumulator()
         self.document = {
             "schema_type": "match_surface",
             "schema_version": "0.2",
@@ -166,9 +190,14 @@ class MatchSurfaceProjector(Spectator):
                     if key not in {"provenance", "seed"}
                 },
             },
-            "players": [self._player_summary(player) for player in players],
+            "players": (
+                copy.deepcopy(kwargs["player_summaries"])
+                if "player_summaries" in kwargs
+                else [self._player_summary(player) for player in players]
+            ),
             "handshakes": self.handshakes,
             "frames": self.frames,
+            "resolutions": self.resolutions,
             "conclusions": self.conclusions,
             "markers": self.markers,
             "economics": self._empty_economics(),
@@ -188,20 +217,59 @@ class MatchSurfaceProjector(Spectator):
     def on_player_conclusion(self, event: Event) -> None:
         self._append_lifecycle_event("agent_self_report", event, self.conclusions)
 
+    def on_player_action_parse_failed(self, event: Event) -> None:
+        # A failed parse consumed a call even though it produced no gameplay frame.
+        if self.document is None:
+            self.on_match_start(None, [], match_id=(event.context or {}).get("match_id"))
+            self._provisional = True
+        self._observe_economics(event.data)
+
     def on_gameplay(self, event: Event) -> None:
         """Project one canonical gameplay event into one frame."""
         if self.document is None:
             match_id = (event.context or {}).get("match_id") or (event.data or {}).get("match_id")
             self.on_match_start(None, [], match_id=match_id)
+            self._provisional = True
 
         data = event.data or {}
+        assert self.document is not None
+        self._observe_economics(data)
         frame = self._project_frame(event, data)
         frame_markers = self._markers_for_frame(frame)
         frame["markers"] = frame_markers
         self.frames.append(frame)
         self.markers.extend(frame_markers)
-        self._accumulate_economics(frame.get("economics") or {})
         self._emit_sink("frame", frame)
+
+    def on_phase_resolved(self, event: Event) -> None:
+        """Preserve one joint transition separately from its decision frames."""
+        if self.document is None:
+            match_id = (event.context or {}).get("match_id")
+            self.on_match_start(None, [], match_id=match_id)
+            self._provisional = True
+
+        data = event.data or {}
+        required = {
+            "mechanic",
+            "phase_index",
+            "participants",
+            "decision_ids",
+            "skipped_players",
+            "state_before",
+            "state_after",
+            "rng_label",
+        }
+        missing = sorted(required - set(data))
+        if missing:
+            raise ValueError(f"Phase resolution missing canonical fields: {', '.join(missing)}")
+        resolution = copy.deepcopy(data)
+        resolution["state_delta"] = self._state_delta(data["state_before"], data["state_after"])
+        resolution["source_event"] = {
+            "type": getattr(event.type, "value", event.type),
+            "timestamp": event.timestamp,
+            "context": copy.deepcopy(event.context),
+        }
+        self.resolutions.append(resolution)
 
     def on_match_end(
         self, result: MatchResult, context: Optional[EventContext] = None, **kwargs: Any
@@ -210,6 +278,7 @@ class MatchSurfaceProjector(Spectator):
         if self.document is None:
             self.on_match_start(None, [], match_id=(context or {}).get("match_id"))
 
+        assert self.document is not None
         match = self.document["match"]
         match["winner"] = result.winner
         match["turns"] = result.metadata.get("turns", len(self.frames))
@@ -218,8 +287,24 @@ class MatchSurfaceProjector(Spectator):
             match["seed"] = result.seed
         if result.metadata:
             match["metadata"].update(copy.deepcopy(result.metadata))
+        failed_response = result.metadata.get("failed_provider_response")
+        if isinstance(failed_response, dict):
+            self._observe_economics(failed_response)
 
+        # Record delivery can explicitly mark otherwise terminal evidence as
+        # incomplete. Preserve that fact; live/in-memory results use the same
+        # mechanical derivation when the Recorder has not enriched metadata.
+        coverage = copy.deepcopy(result.metadata.get("usage_coverage") or self.accounting.summary())
+        match["metadata"].setdefault("usage_coverage", copy.deepcopy(coverage))
+        match["metadata"].setdefault("cost_status", coverage["cost"]["status"])
+        self.document["economics"]["coverage"] = coverage
+        if not coverage["calls"]["stream_complete"]:
+            for key in ("total_cost", "total_tokens", "total_latency_ms"):
+                self.document["economics"][key] = None
+        if "cost" in result.metadata and result.metadata["cost"] is None:
+            self.document["economics"]["total_cost"] = None
         self._emit_sink("finish", self.document)
+        self._provisional = False
 
     def _append_lifecycle_event(
         self, state: str, event: Event, target: List[Dict[str, Any]]
@@ -228,54 +313,63 @@ class MatchSurfaceProjector(Spectator):
         if self.document is None:
             match_id = (event.context or {}).get("match_id") or (event.data or {}).get("match_id")
             self.on_match_start(None, [], match_id=match_id)
+            self._provisional = True
         # The caller passes the current list before a provisional document is
         # created. Resolve it again after MATCH_START because initialization
         # intentionally resets per-match collections.
         target = self.handshakes if is_handshake else self.conclusions
         data = copy.deepcopy(event.data or {})
+        assert self.document is not None
+        self._observe_economics(data)
         interaction = copy.deepcopy(data.get("interaction") or {})
         entry = {
             "player": data.get("player"),
             "state": state,
             "phase": "handshake" if is_handshake else "conclusion",
-            "prompt_text": data.get("prompt_text") or interaction.get("prompt_text"),
-            "prompt_blocks": data.get("prompt_blocks") or interaction.get("prompt_blocks"),
-            "response_text": (
-                data.get("response_text")
-                or data.get("normalized_response")
-                or interaction.get("response_text")
+            "prompt_text": data.get("prompt_text", interaction.get("prompt_text")),
+            "prompt_blocks": data.get("prompt_blocks", interaction.get("prompt_blocks")),
+            "response_text": data.get(
+                "response_text", data.get("normalized_response", interaction.get("response_text"))
             ),
-            "controller_metadata": data.get("controller_metadata")
-            or interaction.get("controller_metadata"),
-            "usage_info": data.get("usage_info") or interaction.get("usage_info"),
+            "controller_metadata": data.get(
+                "controller_metadata", interaction.get("controller_metadata")
+            ),
+            "usage_info": data.get("usage_info", interaction.get("usage_info")),
             "timestamp": event.timestamp,
         }
-        provider_call = data.get("provider_call") or interaction.get("provider_call")
+        provider_call = data.get("provider_call", interaction.get("provider_call"))
         if provider_call is not None:
-            entry.update(
-                {
-                    "provider_call": provider_call,
-                    "retries": data.get("retries"),
-                    "retry_durations": copy.deepcopy(data.get("retry_durations") or []),
-                    "attempt_durations": copy.deepcopy(data.get("attempt_durations") or []),
-                }
-            )
+            entry["provider_call"] = provider_call
+            for key in ("retries", "retry_durations", "attempt_durations"):
+                if key in data or key in interaction:
+                    entry[key] = copy.deepcopy(data.get(key, interaction.get(key)))
         target.append(entry)
 
     def _emit_sink(self, method: str, payload: Dict[str, Any]) -> None:
+        if self._redaction_failed:
+            return
         emitted = copy.deepcopy(payload)
         if self.redactor is not None:
-            emitted = self.redactor(emitted)
+            try:
+                emitted = self.redactor(emitted)
+                if not isinstance(emitted, dict):
+                    raise TypeError("Match Surface redactor must return a dict")
+            except Exception as exc:
+                self._redaction_failed = True
+                self._record_diagnostic(
+                    "redaction_error", {"method": method, "error_type": type(exc).__name__}
+                )
+                raise
         self._call_sink(method, emitted)
 
     def _project_frame(self, event: Event, data: Dict[str, Any]) -> Dict[str, Any]:
         self._assert_canonical(data)
         interaction = copy.deepcopy(data.get("interaction") or {})
         usage_info = copy.deepcopy(interaction.get("usage_info"))
-        return {
+        frame = {
             "phase_index": data["phase_index"],
             "mechanic": data["mechanic"],
-            "player": data["player"],
+            "player": data.get("player"),
             "state_before": copy.deepcopy(data["state_before"]),
             "state_after": copy.deepcopy(data["state_after"]),
             "state_delta": self._state_delta(data["state_before"], data["state_after"]),
@@ -294,12 +388,15 @@ class MatchSurfaceProjector(Spectator):
                 "context": copy.deepcopy(event.context),
             },
         }
+        if data.get("step_kind") == "decision":
+            for key in ("step_kind", "decision_id", "decision_status"):
+                frame[key] = copy.deepcopy(data[key])
+        return frame
 
     def _assert_canonical(self, data: Dict[str, Any]) -> None:
         required = {
             "phase_index",
             "mechanic",
-            "player",
             "action",
             "interaction",
             "state_before",
@@ -307,6 +404,8 @@ class MatchSurfaceProjector(Spectator):
             "turn_context",
         }
         missing = sorted(required - set(data))
+        if data.get("mechanic") == "turn_based" and "player" not in data:
+            missing.append("player")
         if missing:
             raise ValueError(f"Gameplay event missing canonical fields: {', '.join(missing)}")
         action = data.get("action")
@@ -314,6 +413,13 @@ class MatchSurfaceProjector(Spectator):
             raise ValueError("Gameplay event action must be canonical action.value mapping")
         if "turn_index" in data or "prompt" in data:
             raise ValueError("Gameplay event contains retired v1.3 fields")
+        if data.get("step_kind") == "decision":
+            if not data.get("player") or not data.get("decision_id"):
+                raise ValueError("Decision event must identify its Player and decision slot")
+            if data.get("decision_status") not in {"accepted", "skipped"}:
+                raise ValueError("Decision event must declare accepted or skipped status")
+            if data["state_before"] != data["state_after"]:
+                raise ValueError("Decision event must retain an unchanged committed snapshot")
 
     def _markers_for_frame(self, frame: Dict[str, Any]) -> List[Dict[str, Any]]:
         markers: List[Dict[str, Any]] = []
@@ -332,25 +438,45 @@ class MatchSurfaceProjector(Spectator):
         normalized = copy.deepcopy(marker)
         normalized.setdefault("phase_index", phase_index)
         normalized.setdefault("source", "projector")
+        if normalized["source"] not in {"projector", "upstream"}:
+            raise ValueError("Marker source must be projector or upstream")
         normalized.setdefault("severity", "info")
         return normalized
 
-    def _accumulate_economics(self, frame_economics: Dict[str, Any]) -> None:
+    def _observe_economics(self, data: Dict[str, Any]) -> None:
+        """Project all phases from the same deduplicated observed-call ledger."""
+        from ..core.recorder import APIUsageTracker
+
+        assert self.document is not None
+        self.accounting.observe(data, match_id=self.document["source"]["match_id"])
+        coverage = self.accounting.summary(complete=False)
+        usage = APIUsageTracker()
+        for entry in self.accounting.calls.values():
+            # The ledger already scopes identity by Match and Player. Removing
+            # the scalar call ID avoids deduplicating two different Players a
+            # second time, and recomputation accepts a richer later projection.
+            observed = {**entry["usage"], "call_id": None}
+            observed.setdefault("model", "unknown")
+            try:
+                usage.record(observed)
+            except (TypeError, ValueError, OverflowError):
+                # The call itself was observed, but invalid usage cannot supply
+                # a numeric total. Preserve uncertainty without dropping it.
+                usage.record({"model": "unknown"})
         economics = self.document["economics"]
-        usage_info = frame_economics.get("usage_info")
-        if isinstance(usage_info, dict):
-            economics["total_calls"] += 1
-            economics["total_tokens"] += int(
-                usage_info.get("tokens")
-                or usage_info.get("total_tokens")
-                or (
-                    (usage_info.get("prompt_tokens") or usage_info.get("input_tokens") or 0)
-                    + (usage_info.get("completion_tokens") or usage_info.get("output_tokens") or 0)
-                )
-                or 0
-            )
-        economics["total_cost"] += float(frame_economics.get("cost") or 0.0)
-        economics["total_latency_ms"] += float(frame_economics.get("latency_ms") or 0.0)
+        economics.update(
+            total_calls=len(self.accounting.calls),
+            total_tokens=usage.total_tokens,
+            total_cost=usage.total_cost,
+            known_total_cost=usage.known_total_cost,
+            total_latency_ms=usage.total_latency_ms,
+            coverage=coverage,
+        )
+        if coverage["attempts"]["outcome_unknown"]:
+            # Returned usage only covers the surviving response, not additional
+            # dispatches whose consumption and latency remain unrepresented.
+            for key in ("total_cost", "total_tokens", "total_latency_ms"):
+                economics[key] = None
 
     def _call_sink(self, method: str, payload: Dict[str, Any]) -> None:
         try:
@@ -378,21 +504,24 @@ class MatchSurfaceProjector(Spectator):
     @staticmethod
     def _empty_economics() -> Dict[str, Any]:
         return {
+            "scope": "match_all_phases",
+            "scalar_basis": "recorded_usage_scalars; not_repriced",
             "total_calls": 0,
             "total_tokens": 0,
             "total_cost": 0.0,
+            "known_total_cost": 0.0,
             "total_latency_ms": 0.0,
         }
 
     @staticmethod
-    def _usage_number(usage_info: Any, *keys: str) -> float:
+    def _usage_number(usage_info: Any, *keys: str) -> Optional[float]:
         if not isinstance(usage_info, dict):
-            return 0.0
+            return None
         for key in keys:
             value = usage_info.get(key)
-            if isinstance(value, (int, float)):
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
                 return float(value)
-        return 0.0
+        return None
 
     @classmethod
     def _state_delta(cls, before: Dict[str, Any], after: Dict[str, Any]) -> Dict[str, Any]:
@@ -405,7 +534,18 @@ class MatchSurfaceProjector(Spectator):
         if isinstance(before, dict) and isinstance(after, dict):
             keys = sorted(set(before) | set(after), key=str)
             for key in keys:
-                path = f"{prefix}.{key}" if prefix else str(key)
+                # Escape separators so an authored key "a.b" cannot collide
+                # with nested state {"a": {"b": ...}}.
+                part = str(key).replace("\\", "\\\\").replace(".", "\\.")
+                path = f"{prefix}.{part}" if prefix else part
+                if key not in before or key not in after:
+                    delta[path] = {
+                        "before": copy.deepcopy(before.get(key)),
+                        "after": copy.deepcopy(after.get(key)),
+                        "before_present": key in before,
+                        "after_present": key in after,
+                    }
+                    continue
                 cls._collect_delta(path, before.get(key), after.get(key), delta)
             return
         if before != after:

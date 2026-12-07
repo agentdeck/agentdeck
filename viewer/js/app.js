@@ -13,6 +13,8 @@ let currentMatchEntry = null
 let currentHighlightMarkers = []
 let frameCallback = null
 let endCallback = null
+let stateChangeCallback = null
+let activeLoadId = 0
 let localMatchEntries = []
 
 const DEFAULT_MATCH_PATH = 'matches/fixed-damage-01-flashlite-ao-collapse-vs-flash-ao.json'
@@ -151,7 +153,7 @@ function updateMobileCompactLabels() {
 function setMatchOptionsOnSelect(selectEl) {
   if (!selectEl) return
   selectEl.innerHTML = localMatchEntries
-    .map((entry) => `<option value="${entry.path}">${entry.label}</option>`)
+    .map((entry) => `<option value="${escapeHtml(entry.path)}">${escapeHtml(entry.label)}</option>`)
     .join('')
 }
 
@@ -160,7 +162,7 @@ function setSkinOptionsOnSelect(selectEl, skins) {
   selectEl.innerHTML = skins
     .map((skin) => {
       const label = skin.replace(/[-_]/g, ' ').toUpperCase()
-      return `<option value="${skin}">${label}</option>`
+      return `<option value="${escapeHtml(skin)}">${escapeHtml(label)}</option>`
     })
     .join('')
 }
@@ -202,8 +204,14 @@ function closeMobileSheet() {
 // Loading + rendering
 // ============================================================================
 
+function escapeHtml(value) {
+  return String(value ?? '').replace(/[&<>"']/g, (char) => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+  })[char])
+}
+
 function showError(message) {
-  errorContainer.innerHTML = `<div class="error-message">Error: ${message}</div>`
+  errorContainer.innerHTML = `<div class="error-message">Error: ${escapeHtml(message)}</div>`
 }
 
 function clearError() {
@@ -234,8 +242,8 @@ function renderHighlightMarkers() {
           data-turn="${marker.turn}"
           data-frame-index="${marker.frameIndex}"
           style="left: ${marker.percent}%"
-          title="Turn ${marker.turn}: ${marker.icon ? `${marker.icon} ` : ''}${marker.label}"
-          aria-label="Turn ${marker.turn}: ${marker.icon ? `${marker.icon} ` : ''}${marker.label}"
+          title="Turn ${marker.turn}: ${escapeHtml(marker.icon ? `${marker.icon} ` : '')}${escapeHtml(marker.label)}"
+          aria-label="Turn ${marker.turn}: ${escapeHtml(marker.icon ? `${marker.icon} ` : '')}${escapeHtml(marker.label)}"
         >
           <span class="viewer-progress-marker-line" aria-hidden="true"></span>
         </button>
@@ -260,6 +268,8 @@ function destroyViewerRuntime() {
   if (timeline) {
     if (frameCallback) timeline.offFrame(frameCallback)
     if (endCallback) timeline.offEnd(endCallback)
+    if (stateChangeCallback) timeline.offStateChange(stateChangeCallback)
+    timeline.pause()
   }
 
   if (renderer) {
@@ -270,6 +280,7 @@ function destroyViewerRuntime() {
   renderer = null
   frameCallback = null
   endCallback = null
+  stateChangeCallback = null
 }
 
 function createRenderer(data, skin) {
@@ -430,15 +441,15 @@ function displayMatchInfo(data, entry) {
       <div class="match-table-grid">
         <div class="match-cell match-cell-game">
           <span class="match-label">Game</span>
-          <span class="match-value" title="${data.game}">${data.game}</span>
+          <span class="match-value" title="${escapeHtml(data.game)}">${escapeHtml(data.game)}</span>
         </div>
         <div class="match-cell match-cell-match-id">
           <span class="match-label">Match ID</span>
-          <span class="match-value" title="${data.matchId}">${data.matchId}</span>
+          <span class="match-value" title="${escapeHtml(data.matchId)}">${escapeHtml(data.matchId)}</span>
         </div>
         <div class="match-cell match-cell-seed">
           <span class="match-label">Seed</span>
-          <span class="match-value">${data.seed}</span>
+          <span class="match-value">${escapeHtml(data.seed)}</span>
         </div>
         <div class="match-cell match-cell-turns">
           <span class="match-label">Turns</span>
@@ -449,7 +460,7 @@ function displayMatchInfo(data, entry) {
     <div class="match-row match-row-bottom">
       <div class="info-item info-players">
         <span class="info-label">Players</span>
-        <span class="info-value" title="${players}">${players}</span>
+        <span class="info-value" title="${escapeHtml(players)}">${escapeHtml(players)}</span>
       </div>
       <div class="info-item info-winner" id="info-winner">
         <span class="info-label">Winner</span>
@@ -481,10 +492,11 @@ function initializeViewer(data, entry = null) {
 
   reconnectTimeline()
 
-  timeline.onStateChange(() => {
+  stateChangeCallback = () => {
     updateControls()
     updateProgress()
-  })
+  }
+  timeline.onStateChange(stateChangeCallback)
 
   if (controlsTurn) {
     const first = data.frames[0]
@@ -501,6 +513,7 @@ function initializeViewer(data, entry = null) {
 }
 
 async function loadFromUrl(url, options = {}) {
+  const loadId = ++activeLoadId
   const { persistMatch = true, showEmptyOnFailure = true } = options
   const previousStatus = statusText.textContent || 'Ready'
 
@@ -512,6 +525,7 @@ async function loadFromUrl(url, options = {}) {
     if (!response.ok) throw new Error(`Failed to fetch: ${response.status}`)
 
     const json = await response.json()
+    if (loadId !== activeLoadId) return false
     initializeViewer(RecordLoader.load(json), getEntryForPath(url))
     setCurrentMatchSource(url)
     if (!persistMatch) removeStorage(STORAGE_MATCH_KEY)
@@ -521,6 +535,7 @@ async function loadFromUrl(url, options = {}) {
     closeMobileSheet()
     return true
   } catch (err) {
+    if (loadId !== activeLoadId) return false
     showError(`Failed to load match: ${err.message}`)
     console.error('Match load error:', err)
     updateStatus(previousStatus)
@@ -533,18 +548,22 @@ async function loadFromUrl(url, options = {}) {
 }
 
 async function loadMatchFile(file) {
+  const loadId = ++activeLoadId
   const previousStatus = statusText.textContent || 'Ready'
   clearError()
   updateStatus('Loading')
 
   try {
-    initializeViewer(await RecordLoader.loadFromFile(file), null)
+    const data = await RecordLoader.loadFromFile(file)
+    if (loadId !== activeLoadId) return
+    initializeViewer(data, null)
     currentMatchLabel = file.name || 'Uploaded JSON'
     setCurrentMatchSource(null)
     hideMatchPreview()
     syncUrlState()
     closeMobileSheet()
   } catch (err) {
+    if (loadId !== activeLoadId) return
     showError(err.message)
     console.error('Load error:', err)
     updateStatus(previousStatus)
@@ -716,16 +735,32 @@ if (mobileSkinSelect) {
   })
 }
 
+function selectMatchFromPicker(path) {
+  if (path && path !== currentMatchSource) {
+    loadFromUrl(path)
+    return
+  }
+
+  // Returning to the loaded match also cancels any in-flight alternative.
+  activeLoadId += 1
+  clearError()
+  if (timeline) {
+    updateStatus(timeline.isPlaying ? 'Playing'
+      : timeline.currentFrame < 0 ? 'Ready'
+      : timeline.currentFrame >= timeline.totalFrames - 1 ? 'Complete' : 'Paused')
+  }
+  renderSelectedMatchPreview(path)
+  if (isMobileLayout()) closeMobileSheet()
+}
+
 if (matchSelect && mobileMatchSelect) {
   matchSelect.addEventListener('change', () => {
     mobileMatchSelect.value = matchSelect.value
-    if (matchSelect.value && matchSelect.value !== currentMatchSource) loadFromUrl(matchSelect.value)
-    else renderSelectedMatchPreview(matchSelect.value)
+    selectMatchFromPicker(matchSelect.value)
   })
   mobileMatchSelect.addEventListener('change', () => {
     matchSelect.value = mobileMatchSelect.value
-    if (mobileMatchSelect.value && mobileMatchSelect.value !== currentMatchSource) loadFromUrl(mobileMatchSelect.value)
-    else renderSelectedMatchPreview(mobileMatchSelect.value)
+    selectMatchFromPicker(mobileMatchSelect.value)
   })
 }
 

@@ -38,11 +38,14 @@ class CombatDebugRenderer {
   renderFrame(frame) {
     if (!this._container) return;
 
+    this._elements.victoryContainer.style.display = 'none';
+
     // Update frame info
     this._elements.frameNumber.textContent = frame.index + 1;
     this._elements.turnNumber.textContent = frame.turnNumber;
     this._elements.player.textContent = frame.player;
-    this._elements.action.textContent = frame.action;
+    this._elements.action.textContent = typeof frame.action === 'string'
+      ? frame.action : JSON.stringify(frame.action);
 
     // Update state before/after
     this._elements.stateBefore.textContent = JSON.stringify(frame.stateBefore, null, 2);

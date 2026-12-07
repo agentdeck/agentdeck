@@ -7,6 +7,19 @@
 > Audience: Contributors, Research Engineers, Observability Maintainers
 
 ## 1. Purpose
+
+Buffered delivery interruption: once workers have finished, Console MUST drain
+their captured artifacts into the existing event pipeline before propagating a
+user interruption. This bounded delivery scope may defer normal SIGINT and
+subscriber KeyboardInterrupt; it MUST restore the previous signal handler and
+event context, MUST NOT execute another participant response, and MUST NOT
+duplicate delivered events. Sequential worker delivery drains only the current
+artifact and then stops scheduling. Ordinary observer exceptions remain isolated.
+Ordinary observers remain interruptible; deferral applies to durable observers
+and the gaps between emissions. A second SIGINT permits an immediate forced
+stop, for which full artifact delivery cannot be guaranteed. Previous signal
+handlers are restored even when delivery or a forced stop raises.
+
 - **Primary users:** researchers who run large match batches, contributors maintaining console orchestration.  
 - **Problem:** sequential execution makes 100–1000 match experiments slow and opaque during long runs.  
 - **Goal:** allow researchers to opt into parallel match execution without sacrificing determinism, spectator fidelity, or recorder parity; keep console ergonomics unchanged when concurrency is not requested.

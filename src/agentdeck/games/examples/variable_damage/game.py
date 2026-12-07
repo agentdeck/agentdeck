@@ -36,6 +36,8 @@ class VariableDamageGame(TurnBasedGame):
 
     SUPPORTED_INFORMATION_LEVELS = {"full", "partial"}
 
+    CHECKPOINT_SUPPORT = "canonical-state-v1"
+
     def __init__(
         self,
         max_health: int = 100,
@@ -48,7 +50,9 @@ class VariableDamageGame(TurnBasedGame):
         super().__init__()
         if information_level not in self.SUPPORTED_INFORMATION_LEVELS:
             raise ValueError("information_level must be 'full' or 'partial'")
-        if min_attack_damage <= 0 or max_attack_damage <= 0:
+        if any(
+            type(bound) is not int or bound <= 0 for bound in (min_attack_damage, max_attack_damage)
+        ):
             raise ValueError("attack damage bounds must be positive integers")
         if min_attack_damage > max_attack_damage:
             raise ValueError("min_attack_damage must be <= max_attack_damage")

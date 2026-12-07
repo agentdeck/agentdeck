@@ -1,9 +1,9 @@
 # SPEC-GAMEPLAY-EVENT-DATA: Canonical Gameplay Payload
 
 > Status: Final
-> Version: 2.1.0
-> Last Updated: 2026-08-14
-> Implementation: ✅ Implemented in `EventFactory.turn`, `MatchRuntime.record_turn`, `Recorder`, `ReplayEngine`, and parity tests
+> Version: 2.2.0
+> Last Updated: 2026-10-31
+> Implementation: Implemented
 > Review State: consensus-approved
 > Audience: Core contributors, spectator authors, recorder/replay implementers, research tooling maintainers
 
@@ -64,7 +64,7 @@ GameplayEventData = {
 
 | Field | Type | Required | Owner | Notes |
 |-------|------|----------|-------|-------|
-| `mechanic` | str | yes | Mechanic/runtime | Mechanic slug such as `turn_based`. |
+| `mechanic` | str | yes | Game/mechanic/runtime | Effective non-empty mechanic slug, such as `turn_based`, `simultaneous`, or the honest generic fallback `custom`. It MUST describe the `run()` path that produced the event and MUST NOT be inferred from use of `record_turn()`. |
 | `phase_index` | int | yes | Mechanic/runtime | Zero-based canonical phase counter. |
 | `player` | str | mechanic-dependent | Mechanic/runtime | Required for sequential single-actor mechanics; optional for simultaneous mechanics. |
 | `state_before` | object | yes | Mechanic/runtime | JSON-safe state snapshot before the action. |
@@ -151,6 +151,7 @@ TurnLoop -> MatchRuntime.record_turn()
 ## 8. Error Handling & Edge Cases
 
 - Missing required gameplay fields in live emission is a framework bug and SHOULD fail fast in tests.
+- A missing or empty effective mechanic slug MUST fail before emitting a misleading `GAMEPLAY` event.
 - Missing optional provider metadata is represented by `null` or an empty container, not by moving fields elsewhere.
 - Mechanics that are not sequential MAY omit `player` and use mechanic-specific fields such as `actions` inside `turn_context` or an additive field approved by a mechanic spec.
 - Runtime code MUST NOT accept old v1.3 gameplay shapes as compatibility input after the v2.0 break.
@@ -188,6 +189,7 @@ TurnLoop -> MatchRuntime.record_turn()
 
 - Unit-test `EventFactory.turn()` against the exact §4 shape.
 - Unit-test `MatchRuntime.record_turn()` delegates to the same builder and emits no duplicate shape.
+- Exercise a custom simultaneous `Game.run()` through live play, Record, both replay paths, and Match Surface; all must preserve its mechanic slug. Also check the unspecified custom fallback and unchanged stock turn-based events. Existing Records are replayed verbatim, never relabeled retrospectively.
 - Integration-test `.play()` vs `.replay(match=...)` vs `.replay(path=...)` with a deep structural comparison of gameplay event payloads.
 - Unit-test Recorder v2.0 writes canonical gameplay payloads without reshaping.
 - Unit-test ReplayEngine v2.0 re-emits canonical gameplay payloads without reshaping.
@@ -212,3 +214,17 @@ TurnLoop -> MatchRuntime.record_turn()
 - [SPEC-RECORDER.md](SPEC-RECORDER.md)
 - [SPEC-REPLAY.md](SPEC-REPLAY.md)
 - [SPEC-MATCH-SURFACE-PROJECTION.md](SPEC-MATCH-SURFACE-PROJECTION.md)
+
+## Simultaneous decision variant
+
+`SPEC-GAME-MECHANIC-SIMULTANEOUS` §5 defines an additive GAMEPLAY variant with
+`step_kind="decision"`, stable `decision_id`, and `decision_status` equal to
+`accepted` or `skipped`. All existing required fields remain present.
+Equal state_before/state_after snapshots represent unchanged committed state
+during collection, never an applied or no-op action. Only a linked
+PHASE_RESOLVED establishes the joint transition. A skipped policy marker
+retains parser_success=False and MUST NOT be described as a parsed Game action.
+Untagged events retain their existing interpretation, including historical
+mechanic="simultaneous" events. Consumers MUST distinguish the variant by
+step_kind rather than mechanic slug. Raw interaction/usage is not copied into
+resolution events.

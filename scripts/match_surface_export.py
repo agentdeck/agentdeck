@@ -22,7 +22,7 @@ if str(SRC) not in sys.path:
 
 from agentdeck.core.recorder import Recorder
 from agentdeck.core.replay import ReplayEngine
-from agentdeck.spectators.match_surface import JsonArtifactSink, MatchSurfaceProjector
+from agentdeck.spectators.match_surface import InMemorySink, JsonArtifactSink, MatchSurfaceProjector
 
 
 def _load_json(path: Path) -> dict[str, Any]:
@@ -71,10 +71,9 @@ def _normalize_sidecar(sidecar_path: Path) -> dict[str, Any]:
     for index, item in enumerate(highlights_raw, start=1):
         if not isinstance(item, dict):
             raise ValueError(f"{sidecar_path} highlight {index} must be an object")
-        try:
-            turn = int(item["turn"])
-        except (KeyError, TypeError, ValueError) as exc:
-            raise ValueError(f"{sidecar_path} highlight {index} must contain integer turn") from exc
+        turn = item.get("turn")
+        if not isinstance(turn, int) or isinstance(turn, bool):
+            raise ValueError(f"{sidecar_path} highlight {index} must contain integer turn")
         if turn < 1:
             raise ValueError(f"{sidecar_path} highlight {index} turn must be >= 1")
         label = item.get("label")
@@ -187,7 +186,7 @@ def export_record(record_path: Path, output_dir: Path, sidecar_dir: Path | None 
     sidecar = _normalize_sidecar(sidecar_path) if sidecar_path is not None else None
 
     record = Recorder.load_match(record_path)
-    sink = JsonArtifactSink(output_dir)
+    sink = InMemorySink()
     post_process_errors: list[BaseException] = []
     projector = MatchSurfaceProjector(
         sink=sink,
@@ -200,9 +199,14 @@ def export_record(record_path: Path, output_dir: Path, sidecar_dir: Path | None 
     ReplayEngine(record).replay(spectators=[projector], speed=0.0)
     if post_process_errors:
         raise post_process_errors[0]
-    if sink.last_path is None:
-        raise RuntimeError(f"No Match Surface artifact written for {record_path}")
-    return sink.last_path
+    if sink.document is None:
+        raise RuntimeError(f"No Match Surface document produced for {record_path}")
+    expected_frames = sum(event["type"] == "gameplay" for event in record["events"])
+    if len(sink.document.get("frames", [])) != expected_frames:
+        raise RuntimeError(f"Match Surface projection dropped a gameplay frame from {record_path}")
+    artifact_sink = JsonArtifactSink(output_dir)
+    artifact_sink.finish(sink.document)
+    return artifact_sink.last_path
 
 
 def main() -> int:

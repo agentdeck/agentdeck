@@ -29,15 +29,16 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 import copy
 import json
-from typing import TYPE_CHECKING, Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple
 
 from ..game_version import describe_game_version
+from ..teams import Team
 from ..types import ActionResult, Event, GameStatus, RandomGenerator
 
 if TYPE_CHECKING:
     from ..event_factory import EventFactory
     from ..game_event_emitter import GameEventEmitter
-    from ..types import ActionParseError, HandshakeResult, ParseFailurePolicy
+    from ..types import ActionParseError, HandshakeResult, ParseFailurePolicy, TurnContext
 
 
 class Game(ABC):
@@ -66,8 +67,12 @@ class Game(ABC):
         ...     @property
         ...     def default_handshake_template(self) -> str:
         ...         return (
+        ...             "Your participant name is {player_name}.\\n\\n"
         ...             "{game_instructions}\\n\\n"
+        ...             "{player_instructions}\\n\\n"
+        ...             "When gameplay begins, use this response format:\\n"
         ...             "{controller_format}\\n\\n"
+        ...             "For this initial acknowledgement:\\n"
         ...             "{handshake_controller_format}"
         ...         )
         ...
@@ -94,7 +99,11 @@ class Game(ABC):
         - SPEC-GAME.md §8: Complete examples
     """
 
-    def __init__(self) -> None:
+    # Concrete classes must opt in themselves; inherited declarations do not
+    # establish that all mutable state lives in the canonical state dictionary.
+    CHECKPOINT_SUPPORT: Optional[str] = None
+
+    def __init__(self, *, teams: Sequence[Team] = ()) -> None:
         """
         Initialize game instance.
 
@@ -103,10 +112,53 @@ class Game(ABC):
         """
         self.event_factory: Optional[EventFactory] = None
         self.event_emitter: Optional[GameEventEmitter] = None
+        self._teams = tuple(teams)
+        if any(not isinstance(team, Team) for team in self._teams):
+            raise ValueError("Game teams must contain Team descriptions")
+        identifiers = [team.id for team in self._teams]
+        if len(identifiers) != len(set(identifiers)):
+            raise ValueError("Team IDs must be unique within a Game")
+
+    @property
+    def teams(self) -> Tuple[Team, ...]:
+        """Fixed Game configuration; actual affiliations belong in Match state."""
+        return getattr(self, "_teams", ())
+
+    def setup_teams(self, players: List[str]) -> List[Dict[str, Any]]:
+        """Resolve declared names into fresh JSON descriptions for ``state['teams']``.
+
+        Games choose whether every Player must have a team and how many teams
+        they accept. This helper validates references and exclusive membership;
+        it does not assign Players, share information or impose team rules.
+        """
+        if any(not isinstance(name, str) or not name.strip() for name in players):
+            raise ValueError("Player names must be nonempty strings")
+        if len(players) != len(set(players)):
+            raise ValueError("Player names must be unique")
+        roster = set(players)
+        assigned = set()
+        for team in self.teams:
+            for member in team.members:
+                if member not in roster:
+                    raise ValueError(f"Team {team.id!r} references unknown Player {member!r}")
+                if member in assigned:
+                    raise ValueError(f"Player {member!r} belongs to more than one team")
+                assigned.add(member)
+        return [team.as_dict() for team in self.teams]
 
     # ========================================================================
     # Required Abstract Properties
     # ========================================================================
+
+    @property
+    def mechanic(self) -> str:
+        """Stable execution-mechanic slug used in canonical gameplay events.
+
+        Direct ``Game`` subclasses use the honest generic fallback. Mechanic
+        base classes and custom mechanics should provide a more specific slug.
+        The Console records this value but does not dispatch on it.
+        """
+        return "custom"
 
     @property
     @abstractmethod
@@ -146,6 +198,15 @@ class Game(ABC):
         """
 
     @property
+    def targeted_actions(self) -> List[str]:
+        """Allowed actions which require an explicit TARGET from the Player.
+
+        The Controller extracts the exact identity into action metadata. The
+        Game exposes eligible identities in its view and validates the target.
+        """
+        return []
+
+    @property
     @abstractmethod
     def default_handshake_template(self) -> str:
         """
@@ -161,16 +222,25 @@ class Game(ABC):
             >>> @property
             >>> def default_handshake_template(self) -> str:
             ...     return (
+            ...         "Your participant name is {player_name}.\\n\\n"
             ...         "{game_instructions}\\n\\n"
+            ...         "{player_instructions}\\n\\n"
+            ...         "When gameplay begins, use this response format:\\n"
             ...         "{controller_format}\\n\\n"
+            ...         "For this initial acknowledgement:\\n"
             ...         "{handshake_controller_format}"
             ...     )
 
         Placeholders:
             - {game_instructions}: Replaced with self.instructions by PromptBuilder
-            - {strategy}: Player-specific strategy hint (if provided)
+            - {player_name}: Participant identifier from HandshakeContext
+            - {player_instructions}: Optional explicitly supplied instructions
             - {controller_format}: Controller's gameplay response format
-            - {handshake_controller_format}: Controller's response requirements
+            - {handshake_controller_format}: Controller's acknowledgement requirements
+
+        Common instructions are literal text shared by their recipients. Use the
+        outer template for participant identity; names inside rules are not rewritten.
+        A participant identifier does not define a Game role or information boundary.
         """
 
     # ========================================================================
@@ -356,12 +426,15 @@ class Game(ABC):
         for name, value in vars(self).items():
             if name.startswith("_") or name in excluded or callable(value):
                 continue
-            candidate = copy.deepcopy(value)
             try:
-                json.dumps(candidate, allow_nan=False)
+                json.dumps(value, allow_nan=False)
+                candidate = copy.deepcopy(value)
             except (TypeError, ValueError):
                 continue
             config[name] = candidate
+
+        if self.teams:
+            config["teams"] = [team.as_dict() for team in self.teams]
 
         descriptor = {
             "name": self.__class__.__name__,
@@ -369,6 +442,11 @@ class Game(ABC):
             "allowed_actions": list(self.allowed_actions),
             "config": config,
         }
+        if self.targeted_actions:
+            descriptor["targeted_actions"] = list(self.targeted_actions)
+        protocol = getattr(self, "interaction_protocol", None)
+        if protocol is not None:
+            descriptor["interaction_protocol"] = protocol
         json.dumps(descriptor, allow_nan=False)
         return descriptor
 
@@ -387,7 +465,8 @@ class Game(ABC):
 
         Per SPEC-GAME v0.6.0 PF1-PF4, games return a ParseFailurePolicy value instructing
         Console how to handle the failure. Default implementation returns FORFEIT to allow
-        quantifying instruction adherence rates while ensuring matches complete.
+        quantifying instruction adherence rates while ensuring matches complete. With
+        declared teams it returns ABORT_MATCH so no arbitrary other Player is made winner.
 
         Args:
             player_name: Name of the player whose action failed to parse
@@ -415,6 +494,8 @@ class Game(ABC):
         """
         from ..types import ParseFailurePolicy
 
+        if self.teams:
+            return ParseFailurePolicy.ABORT_MATCH
         return ParseFailurePolicy.FORFEIT  # Default: forfeit to enable format adherence metrics
 
     def get_events(
@@ -667,7 +748,7 @@ class Game(ABC):
 
         Default Implementations:
             - TurnBasedGame: Delegates to TurnLoop helper for sequential turns
-            - SimultaneousGame: (future) Collects parallel actions per phase
+            - SimultaneousGame: Collects isolated decisions and resolves each phase jointly
             - RealtimeGame: (future) Async event loop with timeouts
 
         Example (custom mechanic skeleton):

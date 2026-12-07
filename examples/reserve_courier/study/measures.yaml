@@ -1,8 +1,0 @@
-schema_version: 1
-measures:
-- id: courier-behavior
-  implementation:
-    entrypoint: measures.py:behavior_measure
-    artifacts: []
-  parameters: {}
-  material_distributions: []

@@ -27,7 +27,9 @@ def test_root_help_describes_the_complete_study_journey():
     result = run_cli("--help")
 
     assert result.returncode == 0
-    assert "inspect, execute, analyze, and report behavioral Studies" in result.stdout
+    assert "inspect, execute, analyze, and report behavioral Studies" in " ".join(
+        result.stdout.split()
+    )
 
 
 def test_inspect_human_output_has_contract_order_and_assurances(tmp_path):
@@ -77,6 +79,11 @@ def test_validate_json_is_one_portable_stable_document_after_relocation(tmp_path
     assert payload["diagnostics"] == []
     assert payload["data"]["estimated_cost_usd"] is None
     assert payload["data"]["estimated_provider_calls"] is None
+    limits = payload["data"]["execution_groups"][0]["assembly_runs"][0]["limits"]
+    assert limits["concurrency"] == 1
+    assert limits["max_turns"] > 0
+    assert [player["name"] for player in limits["players"]] == ["candidate"]
+    assert all(player["max_retries"] is None for player in limits["players"])
     assert str(first_root) not in first.stdout
     assert str(second_root) not in first.stdout
 

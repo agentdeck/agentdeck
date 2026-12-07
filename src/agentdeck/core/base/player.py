@@ -16,11 +16,23 @@ Key features:
 from __future__ import annotations
 
 import copy
+from ..composition import code_identity
+from ..interaction import (
+    PROTOCOL,
+    ResolvedInteraction,
+    InteractionContractError,
+    attach_interaction,
+    check_handshake_bundle,
+    check_prompt,
+)
 from abc import ABC, abstractmethod
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 from ..prompt_builder import PromptBuilder, _DEFAULT_TEMPLATE
+from ..provider_call_journal import ProviderCallJournal
+from ..secrets import redact
+from ...utils.outcome import outcome_label
 from ..types import (
     ActionResult,
     HandshakeContext,
@@ -29,6 +41,7 @@ from ..types import (
     MatchContext,
     MatchResult,
     PromptBundle,
+    ParseResult,
     RenderResult,
     TurnContext,
 )
@@ -116,6 +129,7 @@ class Player(ABC):
         self.controller = controller
 
         # Set default renderer if not provided (CI1)
+        self.renderer: Renderer
         if renderer is None:
             from ...renderers.text_renderer import TextRenderer
 
@@ -135,12 +149,17 @@ class Player(ABC):
         self.conversation_manager: Optional[ConversationManager] = None
         self._local_history: List[Dict[str, str]] = []
         self._last_exchange: Dict[str, Dict[str, Any]] = {}
+        self._active_interaction: Optional[ResolvedInteraction] = None
+        self._active_view: Optional[Dict[str, Any]] = None
+        self._active_phase: Optional[str] = None
+        self._active_match_id: Optional[str] = None
+        self._active_turn_number: Optional[int] = None
 
         # Logging
         self.logger: Optional[AgentDeckLogger] = None
 
         # Provider-backed subclasses receive this execution-scoped binding from Console.
-        self.provider_call_journal = None
+        self.provider_call_journal: Optional[ProviderCallJournal] = None
 
     # ------------------------------------------------------------------
     # Cloning support for parallel execution (SPEC-PARALLEL v1.0.0)
@@ -153,23 +172,56 @@ class Player(ABC):
         maintain non-serializable state (network clients, thread locks, etc.)
         should override this method to construct a fresh instance.
         """
-        journal = getattr(self, "provider_call_journal", None)
-        memo = {id(journal): None} if journal is not None else None
+        runtime_bindings = ("conversation_manager", "logger", "provider_call_journal")
+        # These execution services can reach locks and the previous Console's
+        # observer graph. Exclude them before copying, then rebind the clone.
+        memo: Dict[int, Any] = {}
+        for name in runtime_bindings:
+            binding = getattr(self, name, None)
+            if binding is not None:
+                memo[id(binding)] = None
         cloned: Player = copy.deepcopy(self, memo)
 
         # Clear runtime bindings that will be re-established by Console._prepare_players
-        if hasattr(cloned, "conversation_manager"):
-            cloned.conversation_manager = None
-        if hasattr(cloned, "logger"):
-            cloned.logger = None
-        if hasattr(cloned, "provider_call_journal"):
-            cloned.provider_call_journal = None
+        for name in runtime_bindings:
+            if hasattr(cloned, name):
+                setattr(cloned, name, None)
 
         return cloned
 
     # =========================================================================
     # Three-Phase Lifecycle Methods (SPEC-PLAYER §4)
     # =========================================================================
+
+    def _handshake_selection(self, game_default):
+        """Use the same precedence for inspection and native composition."""
+        if self._uses_default_handshake_template and game_default:
+            return {
+                "template_override": game_default,
+                "template_id_override": "game_default_handshake",
+            }
+        return {}
+
+    def describe_prompt_configuration(self, game_default=None):
+        selection = {
+            phase.value: self.prompt_builder.describe_selection(
+                phase,
+                **(
+                    self._handshake_selection(game_default)
+                    if phase == LifecyclePhase.HANDSHAKE
+                    else {}
+                ),
+            )
+            for phase in LifecyclePhase
+        }
+        for phase, method in (
+            ("handshake", self.build_handshake_bundle),
+            ("turn", self.decide),
+            ("conclusion", self.conclude),
+        ):
+            selection[phase]["lifecycle_implementation"] = code_identity(method)
+            selection[phase]["scope"] = "native_builder_selection; lifecycle_overrides_may_bypass"
+        return selection
 
     def build_handshake_bundle(self, context: HandshakeContext) -> PromptBundle:
         """
@@ -180,21 +232,29 @@ class Player(ABC):
         """
         empty_render = RenderResult(text="", metadata={})
 
-        handshake_fmt = self.controller.get_handshake_format_instructions()
-        turn_fmt = self.controller.get_format_instructions()
-        handshake_template_override = None
-        template_id_override = None
-        if self._uses_default_handshake_template and context.metadata:
-            handshake_template_override = context.metadata.get("default_handshake_template")
-            if handshake_template_override:
-                template_id_override = "game_default_handshake"
-        return self.prompt_builder.compose(
+        interaction = None
+        if (context.metadata or {}).get("interaction_protocol") == PROTOCOL:
+            contract = self.controller.resolve_response_contract("handshake")
+            if contract is None:
+                raise InteractionContractError(
+                    "Controller does not support standard acknowledgement"
+                )
+            interaction = ResolvedInteraction.create(
+                context.player_name, context.match_id, 0, {}, contract
+            )
+        handshake_fmt = "" if interaction else self.controller.get_handshake_format_instructions()
+        turn_fmt = "" if interaction else self.controller.get_format_instructions()
+        selection = self._handshake_selection(
+            (context.metadata or {}).get("default_handshake_template")
+        )
+        bundle = self.prompt_builder.compose(
             phase=LifecyclePhase.HANDSHAKE,
             render_result=empty_render,
             controller_format=turn_fmt,
             handshake_controller_format=handshake_fmt,
             turn_context=None,
             extras={
+                "player_name": context.player_name,
                 "game_name": context.game_name,
                 "game_instructions": (
                     context.metadata.get("game_instructions", "") if context.metadata else ""
@@ -203,9 +263,9 @@ class Player(ABC):
                     context.metadata.get("player_instructions", "") if context.metadata else ""
                 ),
             },
-            template_override=handshake_template_override,
-            template_id_override=template_id_override,
+            **selection,
         )
+        return attach_interaction(bundle, interaction) if interaction else bundle
 
     def execute_handshake(
         self, bundle: PromptBundle, context: HandshakeContext
@@ -216,15 +276,21 @@ class Player(ABC):
         Returns:
             HandshakeResponse containing raw response and optional usage metadata.
         """
+        interaction = check_handshake_bundle(bundle, context)
+        self._active_interaction = interaction
         self._active_phase = "handshake"
         self._active_match_id = context.match_id
         self._active_turn_number = 0
+        self._active_prompt_composition = copy.deepcopy(bundle.metadata.get("composition"))
         try:
             raw_response = self.get_response(bundle.text)
         finally:
             self._active_phase = None
             self._active_match_id = None
             self._active_turn_number = None
+            self._active_prompt_composition = None
+            self._active_interaction = None
+            self._active_view = None
 
         usage_info = getattr(self, "last_usage_info", None)
         retries = getattr(self, "last_retries", None)
@@ -239,10 +305,13 @@ class Player(ABC):
             phase="handshake",
             turn_context=None,
             prompt_blocks=prompt_blocks,
-            controller_format=self.controller.get_handshake_format_instructions(),
+            controller_format=((bundle.metadata.get("composition") or {}).get("inputs") or {}).get(
+                "handshake_controller_format"
+            ),
             renderer_output=None,
             usage_info=usage_info,
             provider_call=provider_call,
+            prompt_composition=bundle.metadata.get("composition") if interaction else None,
         )
 
         return HandshakeResponse(
@@ -260,6 +329,7 @@ class Player(ABC):
         *,
         turn_context: TurnContext,
         extras: Optional[Dict[str, Any]] = None,
+        interaction: Optional[ResolvedInteraction] = None,
     ) -> ActionResult:
         """
         Execute turn phase (repeated until match ends).
@@ -290,7 +360,13 @@ class Player(ABC):
         """
         # Get player-specific view from game (via Console/TurnLoop in production)
         # For now, assume game_state is already player-specific view
-        player_view = game_state
+        if interaction is not None:
+            interaction.check_context(
+                self.name, "turn", turn_context.match_id, turn_context.turn_number
+            )
+            if interaction.view != game_state:
+                raise InteractionContractError("View differs from the resolved interaction")
+        player_view = interaction.view if interaction else game_state
 
         # Render view via renderer (PP2)
         # Renderer.render() expects state (positional), player, turn_context
@@ -302,28 +378,55 @@ class Player(ABC):
 
         # Build turn prompt via PromptBuilder (PP1, PP3)
         # Pass extras to enable custom placeholders (strategy, hints, deadlines, etc.)
+        controller_format = "" if interaction else self.controller.get_format_instructions()
         bundle = self.prompt_builder.compose(
             phase=LifecyclePhase.TURN,
             render_result=render_result,
-            controller_format=self.controller.get_format_instructions(),
+            controller_format=controller_format,
             turn_context=turn_context,
             extras=extras or {},  # Console/researcher-provided placeholders
         )
+
+        if interaction is not None:
+            bundle = attach_interaction(bundle, interaction)
+            check_prompt(bundle.text, interaction)
+            controller_format = interaction.contract.instruction
+        self._active_interaction = interaction
+        self._active_view = interaction.view if interaction else copy.deepcopy(player_view)
 
         # Obtain the raw Player response.
         self._active_phase = "turn"
         self._active_match_id = turn_context.match_id
         self._active_turn_number = turn_context.turn_number
+        self._active_prompt_composition = copy.deepcopy(bundle.metadata.get("composition"))
         try:
             raw_response = self.get_response(bundle.text)
         finally:
             self._active_phase = None
             self._active_match_id = None
             self._active_turn_number = None
+            self._active_prompt_composition = None
+            self._active_interaction = None
+            self._active_view = None
 
         # Parse action via controller (DS1)
         # Per SPEC-CONTROLLER v1.3.0, controllers return ParseResult
-        parse_result = self.controller.parse(raw_response)
+        try:
+            parse_result = (
+                interaction.contract.parse(raw_response)
+                if interaction
+                else self.controller.parse(raw_response)
+            )
+        except InteractionContractError as exc:
+            # Preserve the actual response using the existing failure event path.
+            # This is an implementation fault, not a reason to retry the participant.
+            parse_result = ParseResult(
+                success=False,
+                action=None,
+                raw_response=raw_response,
+                error=str(exc),
+                metadata={"contract_integrity_error": True},
+            )
 
         # Attach the complete call context before conversion so parse failures retain
         # the same execution truth as successful decisions.
@@ -335,7 +438,8 @@ class Player(ABC):
         parse_result.renderer_output = copy.deepcopy(
             render_result.metadata if render_result.metadata else {}
         )
-        parse_result.controller_format = self.controller.get_format_instructions()
+        parse_result.controller_format = controller_format
+        parse_result.prompt_composition = copy.deepcopy(bundle.metadata.get("composition"))
         parse_result.usage_info = usage_info
         parse_result.provider_call = provider_call
         if hasattr(self, "last_retries"):
@@ -348,6 +452,37 @@ class Player(ABC):
             parse_result.attempt_durations = copy.deepcopy(
                 getattr(self, "last_attempt_durations") or []
             )
+
+        # Preserve in conversation history (CS2)
+        # Capture PM1-PM6 metadata for dialogue array
+        self._record_exchange(
+            bundle.text,
+            raw_response,
+            phase="turn",
+            turn_context=turn_context,
+            prompt_blocks=prompt_blocks,
+            controller_format=controller_format,
+            renderer_output=parse_result.renderer_output,
+            controller_metadata=parse_result.metadata,
+            prompt_composition=bundle.metadata.get("composition"),
+            usage_info=usage_info,
+            provider_call=provider_call,
+        )
+
+        # Captures are observational copies; the outbound prompt and local history
+        # above retain the actual treatment (SPEC-LOCAL-SAFETY LS2/LS5).
+        secrets = getattr(self, "_credential_values", ())
+        for field in (
+            "raw_response",
+            "reasoning",
+            "error",
+            "metadata",
+            "prompt_text",
+            "prompt_blocks",
+            "renderer_output",
+            "controller_format",
+        ):
+            setattr(parse_result, field, redact(getattr(parse_result, field), secrets))
 
         # Convert ParseResult to ActionResult (raises ActionParseError if parsing failed)
         # Per SPEC-CONTROLLER v1.2.0 §5.4 (VF2-VF3): No fallback, failures must surface
@@ -364,8 +499,10 @@ class Player(ABC):
                 "raw_response": raw_response,
                 "turn_number": turn_context.turn_number,
                 "renderer_output": render_result.metadata if render_result.metadata else {},
-                "controller_format": self.controller.get_format_instructions(),
+                "controller_format": controller_format,
                 "template_id": bundle.metadata.get("template_id", "unknown"),
+                "controller_metadata": copy.deepcopy(parse_result.metadata),
+                "prompt_composition": copy.deepcopy(bundle.metadata.get("composition")),
             }
         )
         if usage_info:
@@ -383,20 +520,7 @@ class Player(ABC):
                 getattr(self, "last_attempt_durations") or []
             )
 
-        # Preserve in conversation history (CS2)
-        # Capture PM1-PM6 metadata for dialogue array
-        self._record_exchange(
-            bundle.text,
-            raw_response,
-            phase="turn",
-            turn_context=turn_context,
-            prompt_blocks=action_result.metadata.get("prompt_blocks"),
-            controller_format=self.controller.get_format_instructions(),
-            renderer_output=action_result.metadata.get("renderer_output"),
-            usage_info=usage_info,
-            provider_call=provider_call,
-        )
-
+        action_result.metadata = redact(action_result.metadata, secrets)
         return action_result
 
     def conclude(
@@ -425,27 +549,16 @@ class Player(ABC):
                         return "GG! I played well and secured the win."
                     return "Tough loss. Need to adjust strategy next time."
         """
-        logger = getattr(self, "logger", None)
 
         def _format_outcome() -> str:
             if result.winner is None:
-                return "Draw"
+                return outcome_label(result.winner, result.metadata)
             if result.winner == self.name:
                 return f"You ({self.name}) won the match."
             return f"{result.winner} won the match."
 
-        def _parse_conclusion_metadata(response_text: str) -> Dict[str, Any]:
-            if not response_text:
-                return {}
-            try:
-                parsed = self.controller.parse_conclusion(response_text)
-                return parsed if isinstance(parsed, dict) else {"reflection_text": parsed}
-            except Exception as exc:  # pragma: no cover - defensive
-                if logger:
-                    logger.debug(f"Conclusion parse failed for {self.name}: {exc}")
-                return {}
-
         prompt_text = getattr(match_context, "conclusion_prompt", None)
+        prompt_composition = None
         prompt_blocks: List[Dict[str, Any]]
         renderer_output: Dict[str, Any]
 
@@ -453,53 +566,48 @@ class Player(ABC):
             prompt_blocks = [{"key": "conclusion_prompt", "content": prompt_text, "metadata": {}}]
             renderer_output = {}
         else:
-            try:
-                if self.prompt_builder._conclusion_template is None:
-                    prompt_text = f"Match concluded.\n\n{_format_outcome()}"
-                    prompt_blocks = [
-                        {"key": "outcome", "content": _format_outcome(), "metadata": {}}
-                    ]
-                    renderer_output = {}
-                else:
-                    final_view = self.renderer.render(
-                        result.final_state,
-                        player=self.name,
-                        turn_context=None,
-                    )
-                    render_result = (
-                        final_view
-                        if isinstance(final_view, RenderResult)
-                        else RenderResult(
-                            text=str(final_view),
-                            metadata=(
-                                getattr(final_view, "metadata", {})
-                                if hasattr(final_view, "metadata")
-                                else {}
-                            ),
-                        )
-                    )
-                    bundle = self.prompt_builder.compose(
-                        phase=LifecyclePhase.CONCLUSION,
-                        render_result=render_result,
-                        controller_format="",
-                        handshake_controller_format=None,
-                        turn_context=None,
-                        extras={
-                            "outcome": _format_outcome(),
-                            "player_name": self.name,
-                        },
-                    )
-                    prompt_text = bundle.text
-                    prompt_blocks = self._serialize_prompt_blocks(bundle.blocks)
-                    renderer_output = render_result.metadata if render_result.metadata else {}
-            except Exception as exc:  # pragma: no cover - defensive
-                if logger:
-                    logger.debug(f"Conclusion prompt build failed for {self.name}: {exc}")
+            if self.prompt_builder._conclusion_template is None:
                 prompt_text = f"Match concluded.\n\n{_format_outcome()}"
                 prompt_blocks = [{"key": "outcome", "content": _format_outcome(), "metadata": {}}]
                 renderer_output = {}
+            else:
+                final_state = copy.deepcopy(result.final_state)
+                for key in ("_turn_count", "_first_player_idx"):
+                    final_state.pop(key, None)
+                final_view = self.renderer.render(
+                    final_state,
+                    player=self.name,
+                    turn_context=None,
+                )
+                render_result = (
+                    final_view
+                    if isinstance(final_view, RenderResult)
+                    else RenderResult(
+                        text=str(final_view),
+                        metadata=(
+                            getattr(final_view, "metadata", {})
+                            if hasattr(final_view, "metadata")
+                            else {}
+                        ),
+                    )
+                )
+                bundle = self.prompt_builder.compose(
+                    phase=LifecyclePhase.CONCLUSION,
+                    render_result=render_result,
+                    controller_format="",
+                    handshake_controller_format=None,
+                    turn_context=None,
+                    extras={
+                        "outcome": _format_outcome(),
+                        "player_name": self.name,
+                    },
+                )
+                prompt_text = bundle.text
+                prompt_composition = copy.deepcopy(bundle.metadata.get("composition"))
+                prompt_blocks = self._serialize_prompt_blocks(bundle.blocks)
+                renderer_output = render_result.metadata if render_result.metadata else {}
 
-        controller_metadata = _parse_conclusion_metadata("")
+        controller_metadata: Dict[str, Any] = {}
         self._record_exchange(
             prompt_text,
             "",
@@ -510,6 +618,7 @@ class Player(ABC):
             controller_metadata=controller_metadata,
             renderer_output=renderer_output,
             usage_info=None,
+            prompt_composition=prompt_composition,
         )
 
         return None  # Default: no reflection
@@ -539,7 +648,7 @@ class Player(ABC):
             def get_response(self, prompt: str) -> str:
                 response = openai.ChatCompletion.create(
                     model=self.model,
-                    messages=[{"role": "user", "content": prompt}],
+                    messages=[{"role": "user", "content": prompt, "phase": phase}],
                     temperature=self.config.get("temperature", 1.0),
                 )
                 return response.choices[0].message.content
@@ -612,6 +721,7 @@ class Player(ABC):
         renderer_output: Optional[Dict] = None,
         usage_info: Optional[Dict] = None,
         provider_call: Optional[Dict[str, Any]] = None,
+        prompt_composition: Optional[Dict[str, Any]] = None,
     ) -> None:
         """
         Record prompt/response exchange in conversation history with PM1-PM6 metadata.
@@ -655,22 +765,32 @@ class Player(ABC):
             )
         else:
             # Store locally (CS2)
-            self._local_history.append({"role": "user", "content": prompt})
-            self._local_history.append({"role": "assistant", "content": response})
+            self._local_history.append({"role": "user", "content": prompt, "phase": phase})
+            self._local_history.append({"role": "assistant", "content": response, "phase": phase})
 
         # Preserve the latest exchange per phase for conclusion metadata
-        self._last_exchange[phase] = {
-            "prompt_text": prompt,
-            "prompt_blocks": copy.deepcopy(prompt_blocks) if prompt_blocks else [],
-            "response_text": response,
-            "controller_format": controller_format or "",
-            "controller_metadata": (
-                copy.deepcopy(controller_metadata) if controller_metadata is not None else {}
-            ),
-            "renderer_output": copy.deepcopy(renderer_output) if renderer_output else {},
-            "usage_info": copy.deepcopy(usage_info) if usage_info else None,
-            "provider_call": copy.deepcopy(provider_call) if provider_call else None,
-        }
+        self._last_exchange[phase] = redact(
+            {
+                "prompt_composition": copy.deepcopy(
+                    prompt_composition
+                    if prompt_composition is not None
+                    else ((provider_call or {}).get("composed_input") or {}).get(
+                        "prompt_composition"
+                    )
+                ),
+                "prompt_text": prompt,
+                "prompt_blocks": copy.deepcopy(prompt_blocks) if prompt_blocks else [],
+                "response_text": response,
+                "controller_format": controller_format or "",
+                "controller_metadata": (
+                    copy.deepcopy(controller_metadata) if controller_metadata is not None else {}
+                ),
+                "renderer_output": copy.deepcopy(renderer_output) if renderer_output else {},
+                "usage_info": copy.deepcopy(usage_info) if usage_info else None,
+                "provider_call": copy.deepcopy(provider_call) if provider_call else None,
+            },
+            getattr(self, "_credential_values", ()),
+        )
 
     def _get_last_exchange(self, phase: str) -> Optional[Dict[str, Any]]:
         """Return the last recorded exchange for a lifecycle phase, if available."""
@@ -707,6 +827,9 @@ class Player(ABC):
             "config": effective_config,
             "controller": self._describe_component(self.controller),
             "renderer": self._describe_component(self.renderer),
+            "template_origins": copy.deepcopy(self.prompt_builder.template_origins),
+            "prompt_builder": self.prompt_builder.describe(),
+            "template_scope": "builder_templates_before_game_selection",
             "templates": {
                 "handshake": self.prompt_builder._handshake_template,
                 "turn": self.prompt_builder._turn_template,
@@ -740,13 +863,20 @@ class Player(ABC):
 
     def _describe_component(self, component: Any) -> Dict[str, Any]:
         """Describe a component (controller/renderer) for introspection."""
+
         if hasattr(component, "describe"):
             descriptor = component.describe()
             if isinstance(descriptor, dict):
-                return descriptor
+                return {
+                    **descriptor,
+                    "implementation": code_identity(component),
+                    "coverage": "describe_contract_not_all_runtime_state",
+                }
         return {
             "type": component.__class__.__name__,
             "module": component.__class__.__module__,
+            "implementation": code_identity(component),
+            "coverage": "identity_only_configuration_unknown",
         }
 
     def _truncate_template(self, template: Optional[str], max_length: int = 200) -> Optional[str]:

@@ -22,6 +22,7 @@ Critical invariants:
 from __future__ import annotations
 
 import copy
+import json
 import time
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
@@ -39,7 +40,7 @@ from .types import (
 if TYPE_CHECKING:
     from .base.game import Game
     from .base.player import Player
-    from .console import Console
+    from .console import Console, _MatchWorker
     from .logging import AgentDeckLogger
     from .recorder import Recorder
 
@@ -87,15 +88,15 @@ class MatchRuntime:
     def __init__(
         self,
         *,
-        console: Console,
+        console: Console | _MatchWorker,
         game: Game,
         match_id: str,
         session_id: str,
         batch_id: str,
         seed: int,
         max_turns: int,
-        recorder: Recorder,
-        logger: AgentDeckLogger,
+        recorder: Optional[Recorder],
+        logger: Optional[AgentDeckLogger],
         rng: RandomGenerator,
         previous_match_result: Optional[Any] = None,
         events_list: Optional[List] = None,
@@ -133,8 +134,17 @@ class MatchRuntime:
         self._logger = logger
         self._rng = rng
         self._previous_match_result = previous_match_result
-        self._events_list = events_list  # For replay parity (TL6)
+        self._events_list = events_list if events_list is not None else []
         self._initial_state = initial_state
+        self._mechanic: Optional[str] = None
+        self._last_committed_state: Optional[Dict[str, Any]] = None
+        self._decisions: Dict[str, Dict[str, Any]] = {}
+        self._resolved_phases: set[int] = set()
+
+    @property
+    def mechanic(self) -> Optional[str]:
+        """Mechanic identified by the executing helper, including before its first call."""
+        return self._mechanic
 
     @property
     def match_id(self) -> str:
@@ -180,7 +190,7 @@ class MatchRuntime:
         """Previous match result for stateful ordering."""
         return self._previous_match_result
 
-    def emit_event(self, event_type: str, /, **data: Any) -> None:
+    def emit_event(self, event_type: str | EventType, /, **data: Any) -> None:
         """
         Emit lifecycle or gameplay event with pre-populated context.
 
@@ -199,19 +209,23 @@ class MatchRuntime:
             - Lifecycle ordering and mechanic metadata are enforced by mechanics.
             - EventBus handles context enrichment (session/batch/match IDs).
         """
-        # Prefer console dispatcher when available so worker-mode execution can
-        # capture replay events consistently (parallel replay to main EventBus).
-        dispatch = getattr(self._console, "_dispatch_event", None)
-        if callable(dispatch):
-            dispatch(event_type, events=None, **data)
-            return
-
-        # Fallback for defensive compatibility.
-        # Note: session_id/batch_id/match_id are added to EventContext by EventBus,
-        # not to the event payload. The console/event_bus handles context enrichment.
-        if hasattr(event_type, "value"):
-            event_type = event_type.value
-        self._console.event_bus.emit(event_type, **data)
+        # Preserve the mechanic's phase on domain events as well as GAMEPLAY.
+        bus = self._console.event_bus
+        previous_context = dict(bus._base_context)
+        if data.get("phase_index") is not None:
+            bus.update_context(phase_index=data["phase_index"])
+        try:
+            dispatch = getattr(self._console, "_dispatch_event", None)
+            capture = event_type not in (EventType.LOG, EventType.LOG.value)
+            if callable(dispatch):
+                dispatch(event_type, events=self._events_list if capture else None, **data)
+            else:
+                event = bus.emit(event_type, **data)
+                if self._events_list is not None and capture:
+                    self._events_list.append(copy.deepcopy(event))
+        finally:
+            bus._base_context.clear()
+            bus._base_context.update(previous_context)
 
     def record_turn(
         self,
@@ -253,6 +267,7 @@ class MatchRuntime:
         from .event_factory import EventFactory
 
         event = EventFactory(turn_context.match_id).turn(
+            mechanic=getattr(self._game, "mechanic", "custom"),
             player=player,
             action=action,
             state_before=state_before,
@@ -260,8 +275,128 @@ class MatchRuntime:
             turn_context=turn_context,
             prompt_blocks=prompt_blocks,
         )
-        payload = event.data
-        phase_index = turn_context.phase_index
+        self._emit_gameplay(event.data, turn_context.phase_index)
+
+    def get_player_action(
+        self,
+        player_view: Dict[str, Any],
+        player: Player,
+        *,
+        turn_context: TurnContext,
+        extras: Optional[Dict[str, Any]] = None,
+    ) -> ActionResult:
+        """Use the shared Player/Controller policy broker for this runtime's Game."""
+        return self._console.get_player_action(
+            player_view,
+            player,
+            self._game,
+            turn_context=turn_context,
+            extras=extras,
+        )
+
+    def record_decision(
+        self,
+        *,
+        player: str,
+        state: Dict[str, Any],
+        action: ActionResult,
+        turn_context: TurnContext,
+        decision_id: str,
+    ) -> None:
+        """Capture one simultaneous slot before another call or joint resolution."""
+        from .event_factory import EventFactory
+
+        if not isinstance(decision_id, str) or not decision_id:
+            raise ValueError("A simultaneous decision requires a nonempty decision_id")
+        if decision_id in self._decisions:
+            raise ValueError(f"Duplicate simultaneous decision_id: {decision_id!r}")
+        if turn_context.match_id != self.match_id or turn_context.player != player:
+            raise ValueError("Decision context must identify this match and Player")
+        if turn_context.decision_id not in (None, decision_id):
+            raise ValueError("Decision context and decision_id disagree")
+        if turn_context.phase_index in self._resolved_phases:
+            raise ValueError("Cannot record a decision for an already resolved phase")
+        if any(
+            decision["phase_index"] == turn_context.phase_index and decision["player"] == player
+            for decision in self._decisions.values()
+        ):
+            raise ValueError(f"Duplicate decision slot for Player {player!r}")
+        event = EventFactory(self.match_id).decision(
+            player=player,
+            action=action,
+            state=state,
+            turn_context=turn_context,
+            decision_id=decision_id,
+        )
+        json.dumps(event.data, allow_nan=False)
+        self._emit_gameplay(event.data, turn_context.phase_index)
+        self._decisions[decision_id] = {
+            "phase_index": turn_context.phase_index,
+            "player": player,
+            "skipped": event.data["decision_status"] == "skipped",
+            "state": copy.deepcopy(event.data["state_before"]),
+        }
+
+    def record_phase_resolution(
+        self,
+        *,
+        phase_index: int,
+        participants: List[str],
+        decision_ids: List[str],
+        skipped_players: List[str],
+        state_before: Dict[str, Any],
+        state_after: Dict[str, Any],
+        rng_label: str,
+    ) -> None:
+        """Publish a joint commit whose references account for every selected slot."""
+        from .event_factory import EventFactory
+
+        if phase_index in self._resolved_phases:
+            raise ValueError(f"Phase {phase_index} is already resolved")
+        if (
+            not participants
+            or len(participants) != len(set(participants))
+            or len(decision_ids) != len(participants)
+            or len(decision_ids) != len(set(decision_ids))
+        ):
+            raise ValueError("Resolution requires one distinct decision for every participant")
+        phase_decisions = {
+            identity
+            for identity, decision in self._decisions.items()
+            if decision["phase_index"] == phase_index
+        }
+        if set(decision_ids) != phase_decisions:
+            raise ValueError("Resolution must reference all and only decisions from its phase")
+        public_before = EventFactory._public_state_snapshot(state_before)
+        expected_skipped = []
+        for player, identity in zip(participants, decision_ids):
+            decision = self._decisions[identity]
+            if decision["player"] != player or decision["state"] != public_before:
+                raise ValueError("Resolution references disagree with its participants or snapshot")
+            if decision["skipped"]:
+                expected_skipped.append(player)
+        if skipped_players != expected_skipped:
+            raise ValueError("Resolution skipped_players must match its recorded skipped slots")
+        event = EventFactory(self.match_id).phase_resolution(
+            phase_index=phase_index,
+            participants=participants,
+            decision_ids=decision_ids,
+            skipped_players=skipped_players,
+            state_before=state_before,
+            state_after=state_after,
+            rng_label=rng_label,
+        )
+        json.dumps(event.data, allow_nan=False)
+        if hasattr(self._console, "_current_phase_index"):
+            self._console._current_phase_index = phase_index
+        # Publication can invoke user callbacks that interrupt execution. The
+        # validated transition is already committed when observers can see it.
+        self._last_committed_state = copy.deepcopy(state_after)
+        self._resolved_phases.add(phase_index)
+        self.emit_event(EventType.PHASE_RESOLVED, **event.data)
+
+    def _emit_gameplay(self, payload: Dict[str, Any], phase_index: int) -> None:
+        """Share canonical gameplay dispatch for sequential turns and collected slots."""
 
         # Update Console's phase tracking so MATCH_END/other events get correct context
         if hasattr(self._console, "_current_phase_index"):
@@ -273,26 +408,6 @@ class MatchRuntime:
             # Emit via runtime event bus (not directly to recorder)
             self.emit_event(EventType.GAMEPLAY, **payload)
 
-            # TL6: Also append to events_list for replay parity
-            # ReplayEngine replays from match_result.events, so we must populate it
-            if self._events_list is not None:
-                from .types import Event, EventContext
-
-                snapshot_payload = copy.deepcopy(payload)
-                context: EventContext = {
-                    **self._console.event_bus._base_context,
-                    "phase_index": phase_index,
-                    "timestamp": time.time(),
-                    "monotonic_time": time.monotonic(),
-                }
-                event_snapshot = Event(
-                    type=EventType.GAMEPLAY.value,
-                    data=snapshot_payload,
-                    context=context,
-                    timestamp=context["timestamp"],
-                    duration=0.1,
-                )
-                self._events_list.append(event_snapshot)
         finally:
             self._console.event_bus.clear_context("phase_index")
 
@@ -399,10 +514,11 @@ class MatchRuntime:
             self._game.validate_state(state)
         except Exception as e:
             # Log validation failure with context
-            self._logger.error(
-                f"State validation failed (match_id={self._match_id}, game={self._game.__class__.__name__}): {e}",
-                error=e,
-            )
+            if self._logger is not None:
+                self._logger.error(
+                    f"State validation failed (match_id={self._match_id}, game={self._game.__class__.__name__}): {e}",
+                    error=e,
+                )
             raise
 
     def log(
@@ -459,16 +575,11 @@ class MatchRuntime:
         )
 
     def checkpoint(self, state: Dict[str, Any]) -> None:
+        """Persist a supported complete boundary when checkpoint execution is active.
+
+        Ordinary execution has no persistence request. Checkpoint execution must
+        commit successfully before the mechanic may begin another turn.
         """
-        Hook for future checkpoint/resume functionality.
-
-        Currently a no-op. Mechanics MAY call without worrying about implementation.
-        Console can override to persist state snapshots for long-running experiments.
-
-        Args:
-            state: Current game state to checkpoint
-
-        Note:
-            Runtime automatically forwards to console helper when implemented.
-        """
-        # Future: self._console._checkpoint(state, self._match_context)
+        checkpoint_session = getattr(self._console, "_checkpoint_session", None)
+        if checkpoint_session is not None:
+            checkpoint_session.capture(state)

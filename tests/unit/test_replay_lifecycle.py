@@ -5,12 +5,14 @@ These tests validate SPEC-REPLAY §6.5 (LC1-LC5) and §6.6 (PM1-PM3) requirement
 for replaying handshake and conclusion events with full prompt metadata.
 """
 
+from copy import deepcopy
 from typing import List
 
 import pytest
 
 from agentdeck.core.replay import ReplayEngine
 from agentdeck.core.types import Event, EventType
+from agentdeck.spectators.match_surface import InMemorySink, MatchSurfaceProjector
 
 
 class EventCapture:
@@ -363,9 +365,9 @@ class TestHandshakeReplay:
         start_index = event_types.index(EventType.PLAYER_HANDSHAKE_START)
         assert match_start_index < start_index, "MATCH_START must precede handshake events"
 
-    def test_backfills_handshake_start_prompt_from_complete(self):
+    def test_preserves_missing_handshake_start_prompt(self):
         """
-        ReplayEngine should enrich missing handshake START prompt_text using COMPLETE payloads.
+        PM3: an existing START payload is canonical; only absent START may be synthesized.
         """
         recording = {
             "schema_version": "2.0",
@@ -419,9 +421,7 @@ class TestHandshakeReplay:
 
         handshake_starts = [e for e in spy.events if e.type == EventType.PLAYER_HANDSHAKE_START]
         assert len(handshake_starts) == 1, "Should emit one handshake START"
-        assert (
-            handshake_starts[0].data.get("prompt_text") == "Handshake prompt for Player-1"
-        ), "Handshake START should be enriched with prompt_text"
+        assert handshake_starts[0].data == {"player": "Player-1"}
 
 
 class TestConclusionReplay:
@@ -604,6 +604,67 @@ class TestContextHydration:
 
             assert "match_id" in event.context, f"{event.type} missing match_id in context (CR1)"
             assert event.context["match_id"] == "match_ctx_test", "match_id mismatch"
+
+    def test_preserves_recorded_clocks_and_does_not_reuse_previous_clock(
+        self, sample_recording_with_handshakes
+    ):
+        recording = sample_recording_with_handshakes
+        recording["events"][0]["context"].update(timestamp=0.0, monotonic_time=0.0)
+        original = deepcopy(recording)
+        spy = EventCapture()
+
+        ReplayEngine(recording).replay(spectators=[spy], speed=0)
+
+        handshakes = [
+            event for event in spy.events if event.type == EventType.PLAYER_HANDSHAKE_COMPLETE
+        ]
+        assert handshakes[0].context["timestamp"] == 0.0
+        assert handshakes[0].context["monotonic_time"] == 0.0
+        assert handshakes[1].context["timestamp"] == 980
+        assert handshakes[1].context["monotonic_time"] is None
+        conclusion = next(
+            event for event in spy.events if event.type == EventType.PLAYER_CONCLUSION
+        )
+        assert conclusion.context["timestamp"] == 1500
+        assert conclusion.context["monotonic_time"] is None
+        assert recording == original
+
+    @pytest.mark.parametrize("include_context_clocks", [False, True])
+    def test_repeated_replay_surfaces_preserve_source_clocks(
+        self, sample_recording_with_handshakes, include_context_clocks, monkeypatch
+    ):
+        recording = sample_recording_with_handshakes
+        recording["events"][2]["data"].update(
+            mechanic="turn_based", turn_context={"turn_number": 1, "phase_index": 0}
+        )
+        if include_context_clocks:
+            for index, event in enumerate(recording["events"]):
+                event["context"].update(timestamp=event["timestamp"], monotonic_time=float(index))
+        original = deepcopy(recording)
+        documents = []
+        for playback_time in (10000.0, 20000.0):
+            monkeypatch.setattr("agentdeck.core.event_bus.time.time", lambda: playback_time)
+            monkeypatch.setattr("agentdeck.core.event_bus.time.monotonic", lambda: playback_time)
+            sink = InMemorySink()
+            ReplayEngine(recording).replay(spectators=[MatchSurfaceProjector(sink=sink)], speed=0)
+            documents.append(sink.document)
+
+        assert documents[0] == documents[1]
+        assert documents[0] is not None
+        assert [entry["timestamp"] for entry in documents[0]["handshakes"]] == [
+            950,
+            950,
+            980,
+            980,
+        ]
+        assert documents[0]["conclusions"][0]["timestamp"] == 1500
+        source_event = documents[0]["frames"][0]["source_event"]
+        assert source_event["timestamp"] == 1000
+        assert source_event["context"]["timestamp"] == 1000
+        assert source_event["context"]["monotonic_time"] == (
+            2.0 if include_context_clocks else None
+        )
+        assert recording == original
 
 
 class TestSchemaValidation:

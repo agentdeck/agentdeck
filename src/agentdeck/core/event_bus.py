@@ -19,8 +19,13 @@ from __future__ import annotations
 import copy
 import inspect
 import logging
+import signal
+import threading
 import time
-from typing import Any, Dict, List, Optional, Union
+from contextlib import contextmanager
+from dataclasses import fields, is_dataclass
+from types import FrameType
+from typing import Any, Callable, Dict, Iterator, List, Optional, Union
 
 from .types import Event, EventContext, EventType
 
@@ -71,9 +76,72 @@ class EventBus:
         self._spectators: List[Any] = []
         self._base_context: Dict[str, Any] = {}
         self._logger = logger  # If provided, use for exception logging instead of module logger
+        self._interrupt_deferral_depth = 0
+        self._deferred_interrupt: Optional[KeyboardInterrupt] = None
+        self._interruptible_observer = False
+        self._force_interrupt = False
 
         if session_id is not None:
             self._base_context["session_id"] = session_id
+
+    @contextmanager
+    def defer_interrupts(self) -> Iterator[None]:
+        """Drain already captured events before honoring a user interruption.
+
+        Console uses this only while replaying buffered execution facts. It does
+        not authorize another Game step or participant response. Nested scopes
+        let one parallel Batch finish delivery before the original stop escapes.
+        """
+        outermost = self._interrupt_deferral_depth == 0
+        previous_handler: Optional[Callable[[int, Optional[FrameType]], Any]] = None
+        deferred_signals: List[tuple[int, Optional[FrameType]]] = []
+        signals_seen = 0
+        failed = False
+
+        def remember_signal(signum: int, frame: Optional[FrameType]) -> None:
+            nonlocal signals_seen
+            signals_seen += 1
+            if signals_seen > 1 and previous_handler is not None:
+                self._force_interrupt = True
+                previous_handler(signum, frame)
+                return
+            if self._interruptible_observer and previous_handler is signal.default_int_handler:
+                # Stop an arbitrary observer immediately; EventBus retains the
+                # interruption and delivers the fact to remaining subscribers.
+                raise KeyboardInterrupt()
+            if not deferred_signals:
+                deferred_signals.append((signum, frame))
+
+        if outermost:
+            self._deferred_interrupt = None
+            self._force_interrupt = False
+            if threading.current_thread() is threading.main_thread():
+                candidate = signal.getsignal(signal.SIGINT)
+                # Preserve host SIG_IGN/SIG_DFL behavior. Python's normal Ctrl-C
+                # handler is callable, as are host-installed custom handlers.
+                if callable(candidate):
+                    previous_handler = candidate
+                    signal.signal(signal.SIGINT, remember_signal)
+        self._interrupt_deferral_depth += 1
+        try:
+            yield
+        except BaseException:
+            failed = True
+            raise
+        finally:
+            self._interrupt_deferral_depth -= 1
+            if outermost:
+                if previous_handler is not None:
+                    signal.signal(signal.SIGINT, previous_handler)
+                interrupted = self._deferred_interrupt
+                self._deferred_interrupt = None
+                self._force_interrupt = False
+                if not failed:
+                    if deferred_signals and previous_handler is not None:
+                        pending_signal = deferred_signals[0]
+                        previous_handler(pending_signal[0], pending_signal[1])
+                    if interrupted is not None:
+                        raise interrupted
 
     def subscribe(self, spectator: Any) -> None:
         """
@@ -91,8 +159,7 @@ class EventBus:
             ...         print(f"Match started: {event.data['match_id']}")
             >>> bus.subscribe(MySpectator())
         """
-        if spectator not in self._spectators:
-            self._spectators.append(spectator)
+        self._spectators.append(spectator)
 
     def unsubscribe(self, spectator: Any) -> None:
         """
@@ -103,8 +170,10 @@ class EventBus:
         Args:
             spectator: Previously subscribed spectator
         """
-        if spectator in self._spectators:
-            self._spectators.remove(spectator)
+        for index, registered in enumerate(self._spectators):
+            if registered is spectator:
+                del self._spectators[index]
+                break
 
     def update_context(self, **context_fields: Any) -> None:
         """
@@ -168,6 +237,10 @@ class EventBus:
             >>> bus.emit(EventType.MATCH_START, match_id="m1", players=["A", "B"])
             >>> bus.emit("bid_placed", player="Alice", bid=100)
         """
+        return self._emit_event(self._make_event(event_type, **data))
+
+    def _make_event(self, event_type: Union[EventType, str], **data: Any) -> Event:
+        """Prepare the canonical envelope before framework custody and delivery."""
         # Step 1: Normalize event type to string
         if isinstance(event_type, EventType):
             event_name = event_type.value
@@ -199,9 +272,15 @@ class EventBus:
             duration=0.1,  # Default duration (may be updated later)
         )
 
+        return base_event
+
+    def _emit_event(self, base_event: Event) -> Event:
+        """Deliver an existing envelope without regenerating recorded facts."""
+        event_name = base_event.type
         # Step 4: Route to spectators using snapshot iteration
         # Per Design Decision #5: Use snapshot to allow unsubscribe during emit
         spectators_snapshot = list(self._spectators)
+        interrupted: Optional[KeyboardInterrupt] = None
 
         for spectator in spectators_snapshot:
             try:
@@ -209,9 +288,29 @@ class EventBus:
                 cloned_event = self._clone_event(base_event)
 
                 # Try routing in order: on_<event_name> → on_event
-                self._route_to_spectator(spectator, event_name, cloned_event, data)
+                was_interruptible = self._interruptible_observer
+                self._interruptible_observer = not callable(
+                    getattr(spectator, "_record_delivery_error", None)
+                )
+                try:
+                    self._route_to_spectator(spectator, event_name, cloned_event)
+                finally:
+                    self._interruptible_observer = was_interruptible
 
+            except KeyboardInterrupt as error:
+                if self._force_interrupt:
+                    raise
+                # Finish distributing this already committed fact, including
+                # to a Recorder later in subscription order, then honor stop.
+                if interrupted is None:
+                    interrupted = error
             except Exception as e:
+                report = getattr(spectator, "_record_delivery_error", None)
+                if callable(report):
+                    try:
+                        report(event_name, base_event.context, e)
+                    except Exception:
+                        logger.exception("Observer could not retain its delivery diagnostic")
                 # EI1 invariant: Catch and log, never propagate
                 # Use injected logger if available (for session context), else module logger
                 error_logger = self._logger if self._logger else logger
@@ -219,25 +318,29 @@ class EventBus:
                 # Handle different logger APIs:
                 # - AgentDeckLogger: uses error(msg, error=exception)
                 # - Standard logging: uses error(msg, exc_info=True)
-                if (
-                    hasattr(error_logger, "__class__")
-                    and "AgentDeckLogger" in error_logger.__class__.__name__
-                ):
-                    error_logger.error(
-                        f"Spectator error in {spectator.__class__.__name__}.on_{event_name}",
-                        error=e,  # AgentDeckLogger API
-                    )
-                else:
-                    error_logger.error(
-                        f"Spectator error in {spectator.__class__.__name__}.on_{event_name}",
-                        exc_info=True,  # Standard logging API
-                    )
+                message = f"Spectator error in {spectator.__class__.__name__}.on_{event_name}"
+                try:
+                    from .logging import AgentDeckLogger
 
+                    if isinstance(error_logger, AgentDeckLogger):
+                        error_logger.error(message, error=e)
+                    else:
+                        error_logger.error(message, exc_info=True)
+                except Exception:
+                    # A failed diagnostic sink must not defeat spectator isolation.
+                    try:
+                        logger.error(message, exc_info=(type(e), e, e.__traceback__))
+                    except Exception:
+                        pass
+
+        if interrupted is not None:
+            if self._interrupt_deferral_depth:
+                self._deferred_interrupt = self._deferred_interrupt or interrupted
+            else:
+                raise interrupted
         return base_event
 
-    def _route_to_spectator(
-        self, spectator: Any, event_name: str, event: Event, data: Dict[str, Any]
-    ) -> None:
+    def _route_to_spectator(self, spectator: Any, event_name: str, event: Event) -> None:
         """
         Route event to appropriate spectator handler.
 
@@ -250,10 +353,14 @@ class EventBus:
             spectator: Spectator to route to
             event_name: Normalized event name (e.g., "match_start", "bid_placed")
             event: Cloned Event object
-            data: Original data dict (for legacy kwargs signature)
         """
         # Primary handler: on_<event_name>
         handler = getattr(spectator, f"on_{event_name}", None)
+        from .base.spectator import Spectator
+
+        # Inherited no-op helpers are not an implemented event-specific handler.
+        if getattr(handler, "__func__", None) is getattr(Spectator, f"on_{event_name}", None):
+            handler = None
 
         if handler:
             # Determine signature: Event object vs **kwargs
@@ -263,7 +370,7 @@ class EventBus:
             else:
                 # Legacy signature: on_match_start(**kwargs)
                 # Include context in kwargs for lifecycle/domain handler parity.
-                kwargs = {**data, "context": event.context}
+                kwargs = {**event.data, "context": event.context}
                 handler(**kwargs)
             return
 
@@ -348,26 +455,35 @@ class EventBus:
         from .base.player import Player
         from .base.spectator import Spectator
 
-        # Selectively deepcopy data, excluding unpicklable objects
-        cloned_data = {}
-        for key, value in event.data.items():
-            # Don't deepcopy Player, Game, or Spectator objects - they're read-only in events
+        # Live participants remain read-only references, wherever they occur in
+        # lifecycle payloads. Their containers and all ordinary facts are copied.
+        memo: Dict[int, Any] = {}
+        seen = set()
+
+        def retain_live_references(value: Any) -> None:
+            identity = id(value)
+            if identity in seen:
+                return
+            seen.add(identity)
             if isinstance(value, (Player, Game, Spectator)):
-                cloned_data[key] = value
-            # Don't deepcopy lists of Player/Game/Spectator objects
-            elif (
-                isinstance(value, list)
-                and value
-                and isinstance(value[0], (Player, Game, Spectator))
-            ):
-                cloned_data[key] = value
-            else:
-                cloned_data[key] = copy.deepcopy(value)
+                memo[identity] = value
+            elif isinstance(value, dict):
+                for item in value.values():
+                    retain_live_references(item)
+            elif isinstance(value, (list, tuple)):
+                for item in value:
+                    retain_live_references(item)
+            elif is_dataclass(value) and not isinstance(value, type):
+                for item in fields(value):
+                    retain_live_references(getattr(value, item.name))
+
+        retain_live_references(event.data)
+        cloned_data = copy.deepcopy(event.data, memo)
 
         return Event(
             type=event.type,
             data=cloned_data,
-            context=dict(event.context),  # Clone context dict (prevent mutation leakage)
+            context=copy.deepcopy(event.context),
             timestamp=event.timestamp,
             duration=event.duration,
         )

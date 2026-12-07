@@ -1,0 +1,135 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>AgentDeck Replay Viewer</title>
+
+  <!-- Styles -->
+  <link rel="stylesheet" href="css/base.css">
+  <link rel="stylesheet" href="renderers/fixed_damage/debug/styles.css">
+</head>
+<body>
+  <div class="container">
+    <header>
+      <div class="editorial-brand"><img class="agentdeck-logo" src="images/agentdeck-symbol.png" alt="" width="160" height="160"><span class="editorial-wordmark">AgentDeck</span><span class="editorial-product">Debug Viewer</span></div>
+      <p>Replay recorded AI-agent decisions and outcomes</p>
+    </header>
+
+    <!-- Error display -->
+    <div id="error-container"></div>
+
+    <!-- Global controls (always visible) -->
+    <div id="global-controls" class="global-controls">
+      <label class="global-control global-control-match">
+        Load Match:
+        <select id="match-select" title="Select a local match"></select>
+      </label>
+      <button id="btn-load-match" title="Reload selected match">↻ Reload Match</button>
+      <button id="btn-upload-match" title="Load match from local JSON file">Upload JSON</button>
+      <label class="global-control global-control-skin">
+        Load Skin:
+        <select id="skin-select" title="Select viewer skin"></select>
+      </label>
+    </div>
+
+    <section id="match-preview" class="match-preview" style="display: none;">
+      <div class="match-preview-label">Why watch this match</div>
+      <div id="match-preview-title" class="match-preview-title"></div>
+      <div id="match-preview-subtitle" class="match-preview-subtitle"></div>
+    </section>
+
+    <!-- Mobile compact controls -->
+    <div id="mobile-top-controls" class="mobile-top-controls" style="display: none;">
+      <button id="mobile-btn-match" class="mobile-top-btn" title="Load match">
+        Match: <span id="mobile-match-label">-</span>
+      </button>
+      <button id="mobile-btn-skin" class="mobile-top-btn" title="Load skin">
+        Skin: <span id="mobile-skin-label">-</span>
+      </button>
+      <button id="mobile-btn-more" class="mobile-top-btn mobile-top-btn-icon" title="More options">⋯</button>
+    </div>
+
+    <!-- Mobile bottom sheet -->
+    <div id="mobile-sheet" class="mobile-sheet" aria-hidden="true">
+      <div id="mobile-sheet-backdrop" class="mobile-sheet-backdrop"></div>
+      <div class="mobile-sheet-panel" role="dialog" aria-modal="true" aria-label="Viewer controls">
+        <div class="mobile-sheet-head">
+          <span id="mobile-sheet-title">Controls</span>
+          <button id="mobile-sheet-close" class="mobile-sheet-close" title="Close">✕</button>
+        </div>
+
+        <div id="mobile-sheet-match" class="mobile-sheet-section">
+          <select id="mobile-match-select" title="Select a local match"></select>
+          <button id="mobile-load-match" title="Reload selected match">↻ Reload Match</button>
+        </div>
+
+        <div id="mobile-sheet-skin" class="mobile-sheet-section">
+          <select id="mobile-skin-select" title="Select viewer skin"></select>
+        </div>
+
+        <div id="mobile-sheet-actions" class="mobile-sheet-section">
+          <button id="mobile-upload-match" title="Load match from local JSON file">Upload JSON</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Fallback empty state (only shown when auto-load fails and no match is loaded) -->
+    <div id="empty-state" class="empty-state" style="display: none;">
+      <p>Could not auto-load a default match.</p>
+      <p>Pick one from "Load Match" or upload a JSON file.</p>
+      <button id="btn-empty-upload" title="Load match from local JSON file">Upload JSON</button>
+    </div>
+
+    <!-- Hidden file input -->
+    <input type="file" id="file-input" accept=".json">
+
+    <!-- Synopsis panel (shown after match loads, replaces match-preview) -->
+    <div id="match-synopsis" class="match-synopsis" style="display: none;"></div>
+
+    <!-- One playback surface; attached to Execution by the editorial renderer. -->
+    <div id="controls-container" class="viewer-controls local-playback" role="region" aria-label="Reprodução do histórico de decisões" tabindex="0" style="display: none;">
+      <div class="playback-heading"><span class="playback-eyebrow">Histórico de decisões</span><span id="status-text" class="playback-status">Pausado</span></div>
+      <div class="playback-location"><p class="playback-position"><span data-position-kind>Decisão </span><strong data-local-position>0 de 0</strong></p><span id="controls-turn" class="playback-context">—</span></div>
+      <div class="viewer-progress" id="progress-bar">
+        <div class="progress-rail" aria-hidden="true"><div class="viewer-progress-fill" id="progress-fill"></div></div>
+        <input id="progress-range" data-local-seek type="range" min="0" max="0" value="0" step="1" aria-label="Selecionar decisão do histórico">
+        <div class="viewer-progress-markers" id="progress-markers"></div>
+      </div>
+      <div class="playback-toolbar">
+        <button id="btn-play" data-local-play type="button" class="playback-primary" aria-pressed="false">
+          <svg class="playback-icon" viewBox="0 0 24 24" aria-hidden="true"><path class="playback-play-shape" d="M8 5v14l11-7z" fill="currentColor"/><path class="playback-pause-shape" d="M8 5v14M16 5v14" fill="none" stroke="currentColor" stroke-width="3"/></svg>
+          <span data-play-label>Reproduzir</span>
+        </button>
+        <div class="playback-steps" role="group" aria-label="Navegar pelo histórico">
+          <button id="btn-first" data-local-reset type="button" title="Primeira decisão" aria-label="Primeira decisão"><svg class="playback-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 5v14M18 6l-8 6 8 6"/></svg><span>Início</span></button>
+          <button id="btn-prev" data-local-prev type="button" title="Decisão anterior" aria-label="Decisão anterior"><svg class="playback-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m15 6-6 6 6 6"/></svg><span>Anterior</span></button>
+          <button id="btn-next" data-local-next type="button" title="Próxima decisão" aria-label="Próxima decisão"><svg class="playback-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg><span>Próxima</span></button>
+          <button id="btn-last" data-local-last type="button" title="Última decisão" aria-label="Última decisão"><svg class="playback-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 5v14M6 6l8 6-8 6"/></svg><span>Fim</span></button>
+        </div>
+        <label class="speed-control" for="speed-select"><span>Velocidade</span><select id="speed-select" aria-label="Velocidade de reprodução"><option value="0.5">0,5×</option><option value="1" selected>1×</option><option value="2">2×</option><option value="4">4×</option></select></label>
+      </div>
+      <div class="playback-sequence-heading"><span data-sequence-summary></span><span class="playback-keyboard-hint">Espaço: reproduzir · ← →: navegar</span></div>
+      <div data-playback-sequence></div>
+    </div>
+
+    <!-- Viewer container (shown when match loaded) -->
+    <div id="viewer-container" style="display: none;"></div>
+
+    <!-- Match info (shown when match loaded) -->
+    <div id="match-info" class="match-info" style="display: none;">
+      <div class="info-grid" id="info-grid"></div>
+    </div>
+
+
+  </div>
+
+  <!-- Scripts -->
+  <script src="js/record-loader.js"></script>
+  <script src="js/timeline.js"></script>
+  <script src="js/renderers/index.js"></script>
+  <script src="js/match-metadata.js"></script>
+  <script src="renderers/fixed_damage/debug/renderer.js"></script>
+  <script src="js/app.js"></script>
+</body>
+</html>

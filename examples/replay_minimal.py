@@ -47,7 +47,7 @@ def find_latest_recording(base_dir: Path) -> Path:
     if not base_dir.exists():
         raise FileNotFoundError(
             f"No runs directory found at {base_dir.resolve()}.\n"
-            "Run examples/minimal_experiment.py first to generate a recording."
+            "Run examples/mock_demo.py first to generate a recording."
         )
 
     # Sort sessions by modification time (latest first)
@@ -71,7 +71,7 @@ def find_latest_recording(base_dir: Path) -> Path:
 
     raise FileNotFoundError(
         f"No match recordings found under {base_dir.resolve()}.\n"
-        "Run examples/minimal_experiment.py to generate a recording."
+        "Run examples/mock_demo.py to generate a recording."
     )
 
 
@@ -158,24 +158,20 @@ def main() -> None:
     print(f"Total Tokens: {total['total_tokens']}")
     print(f"  - Prompt: {total['prompt_tokens']}")
     print(f"  - Completion: {total['completion_tokens']}")
-    print(f"Total Cost: ${total['cost']:.4f}")
+    cost = "unavailable" if total["cost"] is None else f"${total['cost']:.4f}"
+    print(f"Total Cost: {cost}")
 
     if token_summary["per_player"]:
         print("\nPer-Player Usage:")
         for player, info in token_summary["per_player"].items():
-            print(
-                f"  {player}: {info['calls']} calls | "
-                f"{info['total_tokens']} tokens | ${info['cost']:.4f}"
-            )
+            cost = "unavailable" if info["cost"] is None else f"${info['cost']:.4f}"
+            print(f"  {player}: {info['calls']} calls | " f"{info['total_tokens']} tokens | {cost}")
 
     pretty_print_header("Match Statistics")
     stats_summary = stats.get_stats()
     print(f"Total Matches: {stats_summary['total_matches']}")
     if stats_summary.get("avg_match_duration"):
-        print(
-            "Replay Processing Duration: "
-            f"{stats_summary['avg_match_duration']:.2f}s"
-        )
+        print("Replay Processing Duration: " f"{stats_summary['avg_match_duration']:.2f}s")
 
     if stats_summary["players"]:
         print("\nPlayer Performance:")
@@ -186,7 +182,7 @@ def main() -> None:
             print(f"  Win Rate: {info['win_rate']:.1%}")
             print(f"  Total Turns: {info['total_turns']}")
 
-    pretty_print_header("Replay complete – parity with live run confirmed ✅")
+    pretty_print_header("Replay complete")
 
 
 if __name__ == "__main__":

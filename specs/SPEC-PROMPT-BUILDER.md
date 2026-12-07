@@ -1,12 +1,17 @@
 # SPEC-PROMPT-BUILDER: Template-Driven Prompt Composition
 
 > Status: Final
-> Version: 0.5.0
-> Last Updated: 2026-08-14
+> Version: 0.5.1
+> Last Updated: 2026-09-14
 > Implementation: ✅ Complete (Phase 6-8 compliance verified)
 > Audience: Researchers, player implementers, prompt engineers
 
 ## 1. Purpose
+
+[SPEC-COMPOSITION-PROVENANCE](SPEC-COMPOSITION-PROVENANCE.md) extends the
+metadata contract with selected template text/hash/origin and dynamic source
+coverage. Description does not evaluate composition or bound providers.
+
 - Provide a deterministic, template-driven prompt builder that supports handshake, turn, and conclusion phases.
 - Allow researchers to control prompt content through explicit template strings—what you write is what you get.
 - Capture prompt metadata (template identifiers, rendered prompts) for recorder, observers, and debugging.
@@ -40,7 +45,7 @@ Create PromptBuilder instance with phase-specific templates.
   - When `Path` provided, builder loads file contents (UTF-8) during initialization
   - Raises `FileNotFoundError` if path doesn't exist, `UnicodeDecodeError` if not valid UTF-8
 - Missing template for a phase → use minimal default (when template not provided):
-  - handshake: `"You are playing {game_name}.\n\n{game_instructions}\n\n{player_instructions}\n\n{controller_format}\n\n{handshake_controller_format}"`
+  - handshake: `"You are playing {game_name}.\nYour participant name is {player_name}.\n\n{game_instructions}\n\n{player_instructions}\n\nWhen gameplay begins, use this response format:\n{controller_format}\n\nFor this initial acknowledgement:\n{handshake_controller_format}"`
   - turn: `"{game_view}\n\n{controller_format}"`
   - conclusion: `"=== Match Concluded ===\n\n{outcome}\n\nFinal state:\n{game_view}"`
 - If `conclusion_template=None` is provided explicitly, PromptBuilder stores `None` for the conclusion template and callers SHOULD skip prompt composition for conclusion (use minimal prompt metadata instead).
@@ -126,6 +131,18 @@ Render prompt for given phase by substituting template placeholders and capturin
 - Any custom provider registered via `bind()`
 
 **Note**: Placeholders from `extras` render as empty string when key not provided, allowing optional content without template changes.
+
+The native Player supplies `player_name` during handshake (SPEC-PLAYER §4).
+Direct callers of `compose()` supply this value themselves; PromptBuilder does
+not infer identity from Game instructions. Substitution is one pass: inserted
+values are literal text, even when they contain braces or another placeholder.
+Precedence is built-in substitutions, then explicit extras, then bound providers.
+This does not change EH1 or require extra blocks in an authored template.
+
+The default handshake distinguishes the current acknowledgement format from
+future gameplay instructions. Authored templates can omit the future format or
+choose different wording. Defaults do not disclose other participants, execution
+seeds or private state merely because that data exists in an execution context.
 
 **Example**:
 ```python
@@ -509,5 +526,5 @@ blocks_rendered = bundle.metadata["blocks_rendered"]  # ["game_view", "controlle
 - `specs/SPEC-CONTROLLER.md` (Format instructions)
 - `specs/SPEC-LLM.md` (LLM invocation)
 - `specs/SPEC.md` §2.4 (Reproducibility)
-- `docs/AGENTS.md` §2.1 (Separation of concerns)
-- `docs/GUIDELINES.md` §2c (Lean writing, simplicity)
+- `specs/SPEC.md` §3.2 (Separation of concerns)
+- `specs/GUIDELINES.md` §2c (Lean writing, simplicity)

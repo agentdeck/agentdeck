@@ -1,8 +1,8 @@
-# SPEC-EVIDENCE v0.1.0
+# SPEC-EVIDENCE v0.2.0
 
 > Status: Final
-> Version: 0.1.0
-> Last Updated: 2026-08-28
+> Version: 0.2.0
+> Last Updated: 2026-11-17
 > Implementation: ✅ Implemented
 > Review State: approved by maintainer for the Research-axis wave
 > Audience: AgentDeck users, Study authors, artifact consumers, Research implementers
@@ -15,7 +15,7 @@ authored assumptions, and mechanical derivation state.
 
 Evidence answers: "what do these exact Records support under this declared
 Measure and Study scope?" It is not an execution Record, report, Finding,
-eligibility decision, or certificate of scientific truth.
+Finding eligibility decision, or certificate of scientific truth.
 
 ## 2. Scope & Philosophy Alignment
 
@@ -40,7 +40,8 @@ eligibility decision, or certificate of scientific truth.
 - **RecordCorpus**: canonical ordered manifest of CorpusRecords selected by
   explicit Cells, independent of any Measure.
 - **Corpus completeness**: exact agreement between expected and present Records
-  for every selected Cell under the current CorpusBinding.
+  for every selected Cell and match slot under the current CorpusBinding,
+  independently of recorded success, failure, or analysis eligibility.
 - **EvidenceResult**: validated copy of one MeasureResult under Evidence
   provenance.
 - **Evidence locator**: stable pair of Evidence hash and result hash.
@@ -50,7 +51,7 @@ eligibility decision, or certificate of scientific truth.
 ## 4. Architecture
 
 ```text
-completed StudyExecution ---------+
+explicit StudyExecution receipts -+
                                   +-> build_record_corpus() -> RecordCorpus
 pinned imported corpus manifest --+                            |
                                                                +-> Measure A
@@ -77,8 +78,8 @@ identities.
 
 One corpus uses exactly one origin kind:
 
-- `study_execution`: one or more exact, non-overlapping StudyExecution receipts
-  for the same PreparedStudy plan;
+- `study_execution`: exact StudyExecution receipts for the same PreparedStudy
+  plan, with disjoint groups or an explicit validated continuation chain;
 - `imported`: explicit portable manifest with logical source id, pinned revision,
   current-schema Record paths and SHA-256 values, original protocol/plan identity
   when known, and authored mappings to the current Study Cells.
@@ -87,8 +88,11 @@ A `study_execution` origin is admissible only when receipts map every Record
 through `ExecutionGroup -> AssemblyRun -> match slot/ordinal -> effective seed`
 to the Cell that the PreparedStudy assigns to that run. A flat ordered Record
 list, directory-name convention, expected-count slicing, or path inference is
-insufficient. Multiple receipts MUST name the same Study plan, MUST NOT select
-the same ExecutionGroup twice, and are canonically ordered by Study group order.
+insufficient. Multiple receipts MUST name the same Study plan. Independent
+receipts MUST NOT select the same ExecutionGroup twice. Explicit continuation
+receipts MAY share a group only with disjoint attempted runs validated under
+`SPEC-EXECUTION-CONTINUATION`; origin order follows dependency and Study order,
+and each Record retains its original producing receipt identity.
 
 An `imported` origin MUST NOT claim that its Records were produced by the current
 PreparedStudy or current Assembly identities. It preserves original source
@@ -127,7 +131,7 @@ Portable serialization contains:
 
 ```json
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "study_binding": {
     "study_id": "information-grounding",
     "plan_sha256": "...",
@@ -155,6 +159,12 @@ The Python object exposes deeply immutable Record payloads loaded through the
 current Recorder contract. It MUST NOT expose batch aggregate statistics as
 substitutes for canonical Match Records.
 
+Failed/unavailable Records occupy their assigned slots. Diagnostics preserve
+these observations and incomplete selected runs separately from `complete`.
+An incomplete relevant group receipt with completed selected runs remains an
+explicit nonblocking diagnostic; completed observations stay analyzable.
+Schema 2 uses this exact observation meaning; no schema-1 artifact is rewritten.
+
 ## 6. Evidence Contract
 
 Canonical Evidence contains only:
@@ -164,7 +174,7 @@ Canonical Evidence contains only:
 - corpus origin kind/identity and binding-authority summary;
 - corpus hash, Record count, expected count, and completeness;
 - Measure id, Measure hash, parameters, implementation identity, and declared
-  material-environment hash;
+  material-environment hash, plus declared `analysis_eligibility`;
 - authored assumptions, explicitly labeled as assumptions;
 - derivation status: `complete` or `unavailable`;
 - flat EvidenceResults copied from validated MeasureOutput;
@@ -197,14 +207,24 @@ does not decide whether a result is suitable for any Finding.
 
 ### Derivation status
 
-- `complete`: the corpus is complete and Measure evaluation returned a valid
+- `complete`: the observed corpus is complete, inputs satisfy the declared
+  Measure analysis eligibility, and evaluation returned a valid
   canonical MeasureOutput. Individual MeasureResults MAY still be explicitly
   unavailable.
 - `unavailable`: the corpus is incomplete or another anticipated condition
   prevented Measure evaluation. No result is silently treated as available.
 
-An incomplete corpus MUST NOT invoke the Measure in v0.1. AgentDeck creates an
+An incomplete corpus MUST NOT invoke the Measure. AgentDeck creates an
 unavailable Evidence artifact with exact missing-count diagnostics.
+
+`completed_records` is the safe default: failed/unavailable observations or
+incomplete selected runs produce unavailable Evidence without Measure invocation.
+`observed_records` permits explicit operational analysis of complete assigned
+observations, including failures. Corpus diagnostics survive successful
+derivation; no Record is omitted or silently converted into a performance score.
+Unrelated failures outside selected Cells do not change eligibility. A complete
+calculation does not certify successful execution or a confirmed sample.
+`SPEC-EVIDENCE-OBSERVED-FAILURES` defines the detailed contract.
 
 Invalid custom Measure output is a contract failure, not Evidence. AgentDeck
 MUST reject it and MUST NOT seal an artifact that could be mistaken for a valid
@@ -251,6 +271,8 @@ derive_evidence(
 - MUST validate exact Study binding, corpus, and Measure identity.
 - MUST record authored assumptions without including them in Measure identity.
 - MUST refuse Measure invocation for an incomplete corpus.
+- MUST apply the declared Measure analysis eligibility and retain corpus
+  diagnostics even when an operational derivation completes.
 - MUST call `evaluate_measure()` once when admissible, validate MeasureOutput,
   construct the authoritative Evidence envelope, and seal its hash.
 - MUST write no Finding, eligibility decision, or narrative report.
@@ -275,6 +297,11 @@ The exact filesystem layout, directory naming, and write transaction belong to
 `SPEC-STUDY-PACKAGE` and its future analysis-output revision. This spec requires
 only that serialization remain portable and that existing canonical artifacts
 never be overwritten.
+
+New Corpus and Evidence artifacts use schema 2. Evidence schema-1 loading and
+serialization retain their original fields, interpretation, and identity;
+schema-2 Evidence records `measure.analysis_eligibility` explicitly. Existing
+readers may reject schema 2 rather than silently reinterpret it.
 
 ## 9. Invariants & Guarantees
 
@@ -329,7 +356,12 @@ never be overwritten.
     receipts; equal counts alone never prove completeness.
 21. **EV21 — Disjoint receipt composition:** multiple current StudyExecution
     receipts MAY compose one corpus only when their plan identities match and
-    their selected ExecutionGroups do not overlap.
+    their selected ExecutionGroups do not overlap, or an explicit validated
+    continuation chain assigns disjoint attempted runs under the same plan.
+22. **EV22 — Observed failures:** missing slots, observed failure Records, and
+    per-Measure eligibility remain distinct. Operational derivation may accept
+    complete assigned observations with failures only through an explicit
+    Measure declaration, without modifying source or confirming performance.
 
 ## 10. Data Flow & Interaction
 
@@ -446,7 +478,7 @@ Acceptance requires:
   that old Records came from current code or current execution plans.
 - **AgentDeck-owned envelope:** custom Measure code cannot self-certify corpus
   completeness, environment, or Evidence identity.
-- **No Evidence eligibility:** phase and completeness remain facts; the Finding
+- **No Finding eligibility:** phase and completeness remain facts; the Finding
   contract owns the future policy for interpreting citation suitability.
 - **Unavailable incomplete corpus:** the first release favors epistemic honesty
   over convenient partial aggregates; descriptive partial analysis can be

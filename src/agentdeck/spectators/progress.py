@@ -8,6 +8,7 @@ from typing import Any, Dict, List, Optional
 
 from ..core.base.spectator import Spectator
 from ..core.types import EventContext, MatchResult
+from ..utils.outcome import has_team_result_scope, outcome_label, summarize_team_outcomes
 
 
 class ProgressDisplay(Spectator):
@@ -86,8 +87,10 @@ class ProgressDisplay(Spectator):
         self.completed_matches += 1
 
         # Track match duration
-        if self.current_match_start > 0:
+        duration = result.metadata.get("duration_seconds", result.metadata.get("duration"))
+        if duration is None and self.current_match_start > 0:
             duration = time.time() - self.current_match_start
+        if duration is not None:
             self.match_durations.append(duration)
 
         # Calculate ETA
@@ -99,14 +102,24 @@ class ProgressDisplay(Spectator):
             eta_str = f" | ETA: {self._format_duration(eta_seconds)}"
 
         # Format progress
-        winner = result.winner or "Draw"
+        outcome = result.metadata.get("outcome")
+        incomplete = outcome in {"aborted", "unavailable", "execution_error", "incomplete"}
+        winner = outcome_label(result.winner, result.metadata)
+        result_label = "Team outcomes" if has_team_result_scope(result) else "Winner"
+        status = f" | Status: {outcome}" if incomplete else ""
         turns = result.metadata.get("turns", "?")
+        counts = f"{turns} turns"
+        if "resolved_phase_count" in result.metadata:
+            counts = (
+                f"{result.metadata.get('decision_count', '?')} decision slots; "
+                f"{turns} observed phases; {result.metadata['resolved_phase_count']} resolved phases"
+            )
 
         msg = (
             f"[Batch {self.batch_id[:8] if self.batch_id else '?'}] "
             f"Match {self.completed_matches}/{self.total_matches} | "
             f"{' vs '.join(self.player_names)} | "
-            f"Winner: {winner} ({turns} turns){eta_str}"
+            f"{result_label}: {winner} ({counts}){status}{eta_str}"
         )
 
         # Use carriage return for in-place update on final match
@@ -122,19 +135,40 @@ class ProgressDisplay(Spectator):
     ) -> None:
         """Display batch summary. Per EI2: avoid raising in cleanup."""
         try:
-            duration = kwargs.get("duration") or (time.time() - self.batch_start_time)
+            duration = kwargs.get("duration")
+            if duration is None:
+                duration = time.time() - self.batch_start_time
 
             # Calculate win rates
-            winners = [r.winner for r in results if r.winner]
+            individual_results = [result for result in results if not has_team_result_scope(result)]
+            winners = [r.winner for r in individual_results if r.winner]
             win_counts: Dict[str, int] = {}
             for winner in winners:
                 win_counts[winner] = win_counts.get(winner, 0) + 1
 
             summary_parts = []
-            for player in self.player_names:
+            individual_players = {
+                player
+                for result in individual_results
+                for player in result.metadata.get("players", [])
+            }
+            for player in self.player_names if individual_results else []:
+                if individual_players and player not in individual_players:
+                    continue
                 wins = win_counts.get(player, 0)
-                win_rate = (wins / len(results) * 100) if results else 0
-                summary_parts.append(f"{player}: {wins}/{len(results)} ({win_rate:.0f}%)")
+                total = len(individual_results)
+                win_rate = (wins / total * 100) if total else 0
+                summary_parts.append(f"{player}: {wins}/{total} ({win_rate:.0f}%)")
+            for team_id, counts in summarize_team_outcomes(results).items():
+                count_text = ", ".join(f"{outcome}: {count}" for outcome, count in counts.items())
+                summary_parts.append(f"Team {team_id}: {count_text}")
+            unclassified_teams = sum(
+                has_team_result_scope(result) and not result.team_outcomes for result in results
+            )
+            if unclassified_teams:
+                summary_parts.append(
+                    f"Team Matches without a declared outcome: {unclassified_teams}"
+                )
 
             msg = (
                 f"\n[Batch {batch_id[:8]}] Complete | "

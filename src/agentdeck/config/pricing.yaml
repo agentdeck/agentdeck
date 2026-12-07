@@ -1,35 +1,184 @@
 # File: pricing.yaml
-# Pricing per 1 million tokens (Input/Output) in USD
+# Standard text-token base prices per 1 million tokens (Input/Output) in USD
 # Sources:
-#   - OpenAI: https://openai.com/api/pricing
+#   - OpenAI: https://developers.openai.com/api/docs/pricing
 #   - Anthropic: https://platform.claude.com/docs/en/about-claude/pricing
 #   - Google Gemini API: https://ai.google.dev/gemini-api/docs/pricing
 #   - Google Vertex AI: https://cloud.google.com/vertex-ai/generative-ai/pricing
 #
+# Scope:
+#   Base input/output rates only, not provider invoices or wallet prices.
+#   Provider category accounting applies catalogued cache rates; legacy calculate_cost
+#   uses base rates. Unsupported modifiers remain incomplete: long-context
+#   tiers, regional premiums, batch/flex/fast pricing, tools or non-text charges.
+#   Anthropic prompt_caching_multipliers are executable category rates. Other
+#   _pricing_modifiers remain reference metadata unless explicitly supported.
+#   Historical rates retain their previous dates unless reverified below.
+#   Retained aliases share the base model rate/date; this is not ID validation.
+#   A pricing entry does not establish API availability or Player compatibility.
+#   Provider _default entries are AgentDeck fallback policy, not provider tariffs.
+#
 # Note:
 #   AgentDeck's Gemini player runs through Vertex AI (`vertexai=True`), so
 #   Vertex AI pricing is authoritative for Google-billed experiment totals.
-#   As of the current snapshot, the standard text-token rates used in research
-#   packages match between the Gemini API and Vertex AI pricing pages for the
-#   Gemini 2.5 Flash / Flash-Lite models used in FixedDamage.
+#   Google entries use the global endpoint base rates; the calculator does not
+#   inspect the configured Vertex region (GeminiPlayer defaults to us-central1).
+#   Gemini 2.5 Flash / Flash-Lite base rates match both official pricing pages.
 
 metadata:
   # Canonical timestamp for this pricing snapshot.
-  updated_at: "2026-09-02"
+  updated_at: "2026-10-27"
   # Backward-compatible alias kept for existing tooling.
-  last_updated: "2026-09-02"
+  last_updated: "2026-10-27"
+  scope: "Standard text input/output and catalogued cache categories; base context band; global endpoints"
   sources:
-    - "https://openai.com/api/pricing"
+    - "https://developers.openai.com/api/docs/pricing"
+    - "https://developers.openai.com/api/docs/models"
     - "https://platform.claude.com/docs/en/about-claude/pricing"
+    - "https://platform.claude.com/docs/en/models/overview"
+    - "https://platform.claude.com/docs/en/about-claude/models/model-ids-and-versions"
+    - "https://platform.claude.com/docs/en/about-claude/model-deprecations"
     - "https://ai.google.dev/gemini-api/docs/pricing"
     - "https://cloud.google.com/vertex-ai/generative-ai/pricing"
+    - "https://docs.cloud.google.com/vertex-ai/generative-ai/docs/learn/model-versions"
 
 openai:
+  # Reference only: GPT-6, GPT-5.6, GPT-5.5 and GPT-5.4 full/pro use
+  # higher rates above 272K input tokens. The calculator uses the base band.
+  _pricing_modifiers:
+    updated_at: "2026-10-26"
+    long_context_threshold_input_tokens: 272000
+    long_context_input_multiplier: 2.0
+    long_context_output_multiplier: 1.5
+    references:
+      - "Threshold/multipliers apply only to models with a long-context band in the source."
+      - "Cache rates vary by model; see the source. They are not applied by calculate_cost."
+      - "GPT-5.6 Sol promotional pricing is available at least through 2026-11-21."
+      - "Eligible data-residency processing endpoints and FedRAMP incur a 10% premium; not applied here."
+
+  # --- Current GPT-6 / GPT-5.6 / GPT-5.5 / GPT-5.4 base rates ---
+  gpt-6-astra:
+    input_cost_per_million: 10.00
+    cached_input_cost_per_million: 1
+    cache_write_30m_cost_per_million: 12.5
+    cache_write_12h_cost_per_million: 25
+    cache_rates_verified_at: "2026-10-27"
+    output_cost_per_million: 50.00
+    last_updated: "2026-10-26"
+    tier: "standard"
+
+  gpt-6.1-sol:
+    input_cost_per_million: 2.00
+    cached_input_cost_per_million: 0.1
+    cache_write_30m_cost_per_million: 2.5
+    cache_write_12h_cost_per_million: 5
+    cache_rates_verified_at: "2026-10-27"
+    output_cost_per_million: 10.00
+    last_updated: "2026-10-26"
+    tier: "standard"
+
+  gpt-6.1-terra:
+    input_cost_per_million: 1.00
+    cached_input_cost_per_million: 0.05
+    cache_write_30m_cost_per_million: 1.25
+    cache_write_12h_cost_per_million: 2.5
+    cache_rates_verified_at: "2026-10-27"
+    output_cost_per_million: 5.00
+    last_updated: "2026-10-26"
+    tier: "standard"
+
+  gpt-6-sol:
+    input_cost_per_million: 2.00
+    output_cost_per_million: 10.00
+    last_updated: "2026-10-26"
+    tier: "standard"
+
+  gpt-6-luna:
+    input_cost_per_million: 0.10
+    cached_input_cost_per_million: 0.01
+    cache_write_30m_cost_per_million: 0.125
+    cache_write_12h_cost_per_million: 0.25
+    cache_rates_verified_at: "2026-10-27"
+    output_cost_per_million: 0.50
+    last_updated: "2026-10-26"
+    tier: "standard"
+
+  gpt-5.6-sol:
+    input_cost_per_million: 4.00
+    cached_input_cost_per_million: 0.4
+    cache_write_30m_cost_per_million: 5
+    cache_write_12h_cost_per_million: 10
+    cache_rates_verified_at: "2026-10-27"
+    output_cost_per_million: 20.00
+    last_updated: "2026-10-26"
+    tier: "standard"
+
+  gpt-5.6-terra:
+    input_cost_per_million: 2.00
+    output_cost_per_million: 12.00
+    last_updated: "2026-10-26"
+    tier: "standard"
+
+  gpt-5.6-luna:
+    input_cost_per_million: 0.20
+    output_cost_per_million: 1.20
+    last_updated: "2026-10-26"
+    tier: "standard"
+
+  gpt-5.5:
+    input_cost_per_million: 5.00
+    output_cost_per_million: 30.00
+    last_updated: "2026-10-26"
+    tier: "standard"
+
+  gpt-5.5-pro:
+    input_cost_per_million: 30.00
+    output_cost_per_million: 180.00
+    last_updated: "2026-10-26"
+    tier: "standard"
+
+  gpt-5.4:
+    input_cost_per_million: 2.50
+    output_cost_per_million: 15.00
+    last_updated: "2026-10-26"
+    tier: "standard"
+
+  gpt-5.4-mini:
+    input_cost_per_million: 0.75
+    output_cost_per_million: 4.50
+    last_updated: "2026-10-26"
+    tier: "standard"
+
+  gpt-5.4-nano:
+    input_cost_per_million: 0.20
+    output_cost_per_million: 1.25
+    last_updated: "2026-10-26"
+    tier: "standard"
+
+  gpt-5.4-pro:
+    input_cost_per_million: 30.00
+    output_cost_per_million: 180.00
+    last_updated: "2026-10-26"
+    tier: "standard"
+
   # --- GPT-5 Series ---
+  chat-latest:
+    input_cost_per_million: 5.00
+    output_cost_per_million: 30.00
+    last_updated: "2026-10-26"
+    tier: "standard"
+
+  gpt-5.3-codex:
+    input_cost_per_million: 1.75
+    output_cost_per_million: 14.00
+    last_updated: "2026-10-26"
+    tier: "standard"
+    # Documented historical tariff; model is deprecated.
+
   gpt-5.2: &gpt52_standard
     input_cost_per_million: 1.75
     output_cost_per_million: 14.00
-    last_updated: "2026-02-13"
+    last_updated: "2026-10-26"
     tier: "standard"
   gpt-5.2-chat-latest: *gpt52_standard
   gpt-5.2-codex: *gpt52_standard
@@ -37,7 +186,7 @@ openai:
   gpt-5.1: &gpt51_standard
     input_cost_per_million: 1.25
     output_cost_per_million: 10.00
-    last_updated: "2026-02-13"
+    last_updated: "2026-10-26"
     tier: "standard"
   gpt-5.1-chat-latest: *gpt51_standard
   gpt-5.1-codex-max: *gpt51_standard
@@ -46,7 +195,7 @@ openai:
   gpt-5: &gpt5_standard
     input_cost_per_million: 1.25
     output_cost_per_million: 10.00
-    last_updated: "2026-02-13"
+    last_updated: "2026-10-26"
     tier: "standard"
   gpt-5-chat-latest: *gpt5_standard
   gpt-5-codex: *gpt5_standard
@@ -55,122 +204,132 @@ openai:
   gpt-5-mini: &gpt5mini_standard
     input_cost_per_million: 0.25
     output_cost_per_million: 2.00
-    last_updated: "2026-02-13"
+    last_updated: "2026-10-26"
     tier: "standard"
   gpt-5.1-codex-mini: *gpt5mini_standard
 
   gpt-5-nano:
     input_cost_per_million: 0.05
     output_cost_per_million: 0.40
-    last_updated: "2026-02-13"
+    last_updated: "2026-10-26"
     tier: "standard"
 
   gpt-5.2-pro:
     input_cost_per_million: 21.00
     output_cost_per_million: 168.00
-    last_updated: "2026-02-13"
+    last_updated: "2026-10-26"
     tier: "pro"
 
   gpt-5-pro:
     input_cost_per_million: 15.00
     output_cost_per_million: 120.00
-    last_updated: "2026-02-13"
+    last_updated: "2026-10-26"
     tier: "pro"
 
   # --- O-Series (Reasoning) ---
   o3: &o3_standard
     input_cost_per_million: 2.00
     output_cost_per_million: 8.00
-    last_updated: "2026-02-13"
+    last_updated: "2026-10-26"
     tier: "standard"
 
   o3-pro:
     input_cost_per_million: 20.00
     output_cost_per_million: 80.00
-    last_updated: "2026-02-13"
+    last_updated: "2026-10-26"
     tier: "pro"
 
   o3-deep-research:
     input_cost_per_million: 10.00
     output_cost_per_million: 40.00
-    last_updated: "2026-02-13"
+    last_updated: "2026-10-26"
     tier: "standard"
 
   o4-mini: &o4mini_standard
     input_cost_per_million: 1.10
     output_cost_per_million: 4.40
-    last_updated: "2026-02-13"
+    last_updated: "2026-10-26"
     tier: "standard"
 
   o4-mini-deep-research:
     input_cost_per_million: 2.00
     output_cost_per_million: 8.00
-    last_updated: "2026-02-13"
+    last_updated: "2026-10-26"
     tier: "standard"
 
   o3-mini: &o3mini_standard
     input_cost_per_million: 1.10
     output_cost_per_million: 4.40
-    last_updated: "2026-02-13"
+    last_updated: "2026-10-26"
     tier: "standard"
 
   o1:
     input_cost_per_million: 15.00
     output_cost_per_million: 60.00
-    last_updated: "2026-02-13"
+    last_updated: "2026-10-26"
     tier: "standard"
 
   o1-pro:
     input_cost_per_million: 150.00
     output_cost_per_million: 600.00
-    last_updated: "2026-02-13"
+    last_updated: "2026-10-26"
     tier: "pro"
 
   o1-mini:
     input_cost_per_million: 1.10
     output_cost_per_million: 4.40
-    last_updated: "2026-02-13"
+    last_updated: "2026-10-26"
     tier: "standard"
 
   # --- GPT-4.1 Series ---
   gpt-4.1: &gpt41_standard
+    cached_input_cost_per_million: 0.5
     input_cost_per_million: 2.00
     output_cost_per_million: 8.00
-    last_updated: "2026-02-13"
+    last_updated: "2026-10-26"
     tier: "standard"
 
   gpt-4.1-mini: &gpt41mini_standard
+    cached_input_cost_per_million: 0.1
     input_cost_per_million: 0.40
     output_cost_per_million: 1.60
-    last_updated: "2026-02-13"
+    last_updated: "2026-10-26"
     tier: "standard"
 
+  # Snapshot verified 2026-12-05; retained for exact historical model identities.
+  # https://developers.openai.com/api/docs/models/gpt-4.1-mini
+  gpt-4.1-mini-2025-04-14: *gpt41mini_standard
+
   gpt-4.1-nano:
+    cached_input_cost_per_million: 0.025
     input_cost_per_million: 0.10
     output_cost_per_million: 0.40
-    last_updated: "2026-02-13"
+    last_updated: "2026-10-26"
     tier: "standard"
 
   # --- GPT-4o Series ---
   gpt-4o: &gpt4o_standard
+    cached_input_cost_per_million: 1.25
     input_cost_per_million: 2.50
     output_cost_per_million: 10.00
-    last_updated: "2026-02-13"
+    last_updated: "2026-10-26"
     tier: "standard"
   gpt-4o-search-preview: *gpt4o_standard
 
   gpt-4o-2024-05-13:
     input_cost_per_million: 5.00
     output_cost_per_million: 15.00
-    last_updated: "2026-02-13"
+    last_updated: "2026-10-26"
     tier: "standard"
 
   # --- GPT-4o Mini Series ---
   gpt-4o-mini: &gpt4omini_standard
+    cached_input_cost_per_million: 0.075
     input_cost_per_million: 0.15
     output_cost_per_million: 0.60
-    last_updated: "2026-02-13"
+    last_updated: "2026-10-26"
     tier: "standard"
+  gpt-4o-mini-2024-07-18: *gpt4omini_standard
   gpt-4o-mini-search-preview: *gpt4omini_standard
   gpt-4o-mini-audio-preview: *gpt4omini_standard
 
@@ -178,95 +337,93 @@ openai:
   gpt-realtime:
     input_cost_per_million: 4.00
     output_cost_per_million: 16.00
-    last_updated: "2026-02-13"
+    last_updated: "2026-10-26"
     tier: "standard"
 
   gpt-realtime-mini:
     input_cost_per_million: 0.60
     output_cost_per_million: 2.40
-    last_updated: "2026-02-13"
+    last_updated: "2026-10-26"
     tier: "standard"
 
   gpt-4o-realtime-preview:
     input_cost_per_million: 5.00
     output_cost_per_million: 20.00
-    last_updated: "2026-02-13"
+    last_updated: "2026-10-26"
     tier: "standard"
 
   gpt-4o-mini-realtime-preview:
     input_cost_per_million: 0.60
     output_cost_per_million: 2.40
-    last_updated: "2026-02-13"
+    last_updated: "2026-10-26"
     tier: "standard"
 
   # --- Audio Series ---
   gpt-audio:
     input_cost_per_million: 2.50
     output_cost_per_million: 10.00
-    last_updated: "2026-02-13"
+    last_updated: "2026-10-26"
     tier: "standard"
 
   gpt-audio-mini:
     input_cost_per_million: 0.60
     output_cost_per_million: 2.40
-    last_updated: "2026-02-13"
+    last_updated: "2026-10-26"
     tier: "standard"
 
   gpt-4o-audio-preview:
     input_cost_per_million: 2.50
     output_cost_per_million: 10.00
-    last_updated: "2026-02-13"
+    last_updated: "2026-10-26"
     tier: "standard"
 
   # --- Codex Series ---
   codex-mini-latest:
     input_cost_per_million: 1.50
     output_cost_per_million: 6.00
-    last_updated: "2026-02-13"
+    last_updated: "2026-10-26"
     tier: "standard"
 
   # --- Computer Use ---
   computer-use-preview:
     input_cost_per_million: 3.00
     output_cost_per_million: 12.00
-    last_updated: "2026-02-13"
+    last_updated: "2026-10-26"
     tier: "standard"
 
-  # --- Transcription / Speech (Text token pricing) ---
-  gpt-4o-mini-tts:
-    input_cost_per_million: 0.60
-    output_cost_per_million: 0.00
-    last_updated: "2026-02-13"
-    tier: "standard"
+  # --- Transcription (Text token pricing) ---
+  # gpt-4o-mini-tts has text input but only audio output: no complete text
+  # tariff pair. Omitted instead of treating an unpublished text rate as zero.
+  # https://developers.openai.com/api/docs/models/gpt-4o-mini-tts
 
   gpt-4o-transcribe:
     input_cost_per_million: 2.50
     output_cost_per_million: 10.00
-    last_updated: "2026-02-13"
+    last_updated: "2026-10-26"
     tier: "standard"
 
   gpt-4o-transcribe-diarize:
     input_cost_per_million: 2.50
     output_cost_per_million: 10.00
-    last_updated: "2026-02-13"
+    last_updated: "2026-10-26"
     tier: "standard"
 
   gpt-4o-mini-transcribe:
     input_cost_per_million: 1.25
     output_cost_per_million: 5.00
-    last_updated: "2026-02-13"
+    last_updated: "2026-10-26"
     tier: "standard"
 
   # --- Legacy GPT-4/GPT-3.5 Standard ---
   gpt-4:
     input_cost_per_million: 30.00
     output_cost_per_million: 60.00
-    last_updated: "2023-11-06"
+    last_updated: "2026-10-26"
     tier: "standard"
   gpt-3.5-turbo:
     input_cost_per_million: 0.50
     output_cost_per_million: 1.50
-    last_updated: "2023-11-06"
+    last_updated: "2026-10-26"
     tier: "standard"
 
   # --- Defaults ---
@@ -282,81 +439,162 @@ openai:
 # ============================================================================
 anthropic:
   _pricing_modifiers:
-    updated_at: "2026-09-02"
+    updated_at: "2026-10-26"
     prompt_caching_multipliers:
       write_5m: 1.25
       write_1h: 2.0
       read: 0.1
+    cache_read_multiplier_overrides:
+      claude-fable-5-1: 0.025
+      claude-mythos-5-1: 0.025
+      claude-opus-5-5: 0.05
+      claude-sonnet-5-5: 0.05
+    references:
+      - "Haiku 5.5 prompts >100K cost $0.50 input / $2.50 output per 1M tokens."
+      - "Haiku 5.5 base-band cache read/write-5m/write-1h: $0.01/$0.125/$0.20."
+      - "US-only inference costs 1.1x on models that support inference_geo."
     batch_discount_multiplier: 0.5
 
-  # --- Claude 5 Series (Latest) ---
+  # --- Current Claude API IDs ---
+  # Claude 4.6+ IDs use hyphens, not dots. Older local spellings below are
+  # retained for pricing lookup compatibility, not advertised as API IDs.
+  claude-fable-5-1:
+    input_cost_per_million: 10.00
+    output_cost_per_million: 50.00
+    last_updated: "2026-10-26"
+    tier: "standard"
+
+  claude-mythos-5-1:
+    input_cost_per_million: 10.00
+    output_cost_per_million: 50.00
+    last_updated: "2026-10-26"
+    tier: "standard"
+
+  claude-opus-5-5:
+    input_cost_per_million: 4.00
+    output_cost_per_million: 20.00
+    last_updated: "2026-10-26"
+    tier: "standard"
+
+  claude-sonnet-5-5:
+    input_cost_per_million: 2.00
+    output_cost_per_million: 10.00
+    last_updated: "2026-10-26"
+    tier: "standard"
+
+  claude-haiku-5-5:
+    input_cost_per_million: 0.10
+    output_cost_per_million: 0.50
+    last_updated: "2026-10-26"
+    tier: "standard"
+    # Base band: prompts <=100K. Above 100K: $0.50 input / $2.50 output.
+
+  claude-fable-5:
+    input_cost_per_million: 10.00
+    output_cost_per_million: 50.00
+    last_updated: "2026-10-26"
+    tier: "standard"
+
+  claude-mythos-5:
+    input_cost_per_million: 10.00
+    output_cost_per_million: 50.00
+    last_updated: "2026-10-26"
+    tier: "standard"
+
+  claude-opus-4-8:
+    input_cost_per_million: 5.00
+    output_cost_per_million: 25.00
+    last_updated: "2026-10-26"
+    tier: "standard"
+
+  claude-opus-4-7:
+    input_cost_per_million: 5.00
+    output_cost_per_million: 25.00
+    last_updated: "2026-10-26"
+    tier: "standard"
+
+  claude-sonnet-4-6:
+    input_cost_per_million: 3.00
+    output_cost_per_million: 15.00
+    last_updated: "2026-10-26"
+    tier: "standard"
+
+  # --- Claude 5 Series ---
   claude-opus-5:
     input_cost_per_million: 5.00
     output_cost_per_million: 25.00
-    last_updated: "2026-09-02"
+    last_updated: "2026-10-26"
     tier: "standard"
 
   claude-sonnet-5:
     input_cost_per_million: 2.00
     output_cost_per_million: 10.00
-    last_updated: "2026-09-02"
+    last_updated: "2026-10-26"
     tier: "standard"
 
   # --- Claude 4.6 Series ---
-  claude-opus-4.6-latest: &claude_opus_46
+  claude-opus-4-6: &claude_opus_46
     input_cost_per_million: 5.00
     output_cost_per_million: 25.00
-    last_updated: "2026-02-13"
+    last_updated: "2026-10-26"
     tier: "standard"
   claude-opus-4.6: *claude_opus_46
+  claude-opus-4.6-latest: *claude_opus_46
 
-  # --- Claude 4.5 Series (Latest) ---
+  # --- Claude 4.5 Series ---
   claude-opus-4-5-20251101: &claude_opus_45
     input_cost_per_million: 5.00
     output_cost_per_million: 25.00
-    last_updated: "2026-02-13"
+    last_updated: "2026-10-26"
     tier: "standard"
   claude-opus-4.5-latest: *claude_opus_45
   claude-opus-4.5: *claude_opus_45
+  claude-opus-4-5: *claude_opus_45
 
-  claude-sonnet-4-5-20251101: &claude_sonnet_45
+  claude-sonnet-4-5-20250929: &claude_sonnet_45
     input_cost_per_million: 3.00
     output_cost_per_million: 15.00
-    last_updated: "2026-02-13"
+    last_updated: "2026-10-26"
     tier: "standard"
-  claude-sonnet-4-5-20250929: *claude_sonnet_45
+  # Historical local spelling; not an official model ID.
+  claude-sonnet-4-5-20251101: *claude_sonnet_45
   claude-sonnet-4.5-latest: *claude_sonnet_45
   claude-sonnet-4.5: *claude_sonnet_45
+  claude-sonnet-4-5: *claude_sonnet_45
 
-  claude-haiku-4-5-20251101: &claude_haiku_45
+  claude-haiku-4-5-20251001: &claude_haiku_45
     input_cost_per_million: 1.00
     output_cost_per_million: 5.00
-    last_updated: "2026-02-13"
+    last_updated: "2026-10-26"
     tier: "standard"
-  claude-haiku-4-5-20251001: *claude_haiku_45
+  # Historical local spelling; not an official model ID.
+  claude-haiku-4-5-20251101: *claude_haiku_45
   claude-haiku-4.5-latest: *claude_haiku_45
   claude-haiku-4.5: *claude_haiku_45
+  claude-haiku-4-5: *claude_haiku_45
 
   # --- Claude 4.1 Series ---
-  claude-opus-4-1-20250514: &claude_opus_41
+  claude-opus-4-1-20250805: &claude_opus_41
     input_cost_per_million: 15.00
     output_cost_per_million: 75.00
-    last_updated: "2026-02-13"
+    last_updated: "2026-10-26"
     tier: "standard"
+  # Historical local spellings; not official model IDs.
+  claude-opus-4-1-20250514: *claude_opus_41
   claude-opus-4.1-latest: *claude_opus_41
 
   # --- Claude 4 Series ---
   claude-opus-4-20250514: &claude_opus_4
     input_cost_per_million: 15.00
     output_cost_per_million: 75.00
-    last_updated: "2026-02-13"
+    last_updated: "2026-10-26"
     tier: "standard"
   claude-opus-4-latest: *claude_opus_4
 
   claude-sonnet-4-20250514: &claude_sonnet_4
     input_cost_per_million: 3.00
     output_cost_per_million: 15.00
-    last_updated: "2026-02-13"
+    last_updated: "2026-10-26"
     tier: "standard"
   claude-sonnet-4-latest: *claude_sonnet_4
 
@@ -379,7 +617,7 @@ anthropic:
   claude-3-5-haiku-20241022: &claude_haiku_35
     input_cost_per_million: 0.80
     output_cost_per_million: 4.00
-    last_updated: "2026-02-13"
+    last_updated: "2026-10-26"
     tier: "standard"
   claude-3-5-haiku-latest: *claude_haiku_35
 
@@ -407,25 +645,108 @@ anthropic:
 
 # ============================================================================
 # Google Gemini Models
-# Source: https://ai.google.dev/gemini-api/docs/pricing
+# Source: https://cloud.google.com/vertex-ai/generative-ai/pricing
+# Cross-check: https://ai.google.dev/gemini-api/docs/pricing
 #
 # Notes:
 # - This section tracks the standard text-token rates used by AgentDeck's
 #   current token-based cost calculator.
+# - Local -long-context suffixes are tariff aliases, not provider model IDs.
 # - Modality-specific (audio/image/video) and per-image/per-second pricing are
 #   documented under _pricing_modifiers and not yet applied automatically.
 # ============================================================================
 google:
   _pricing_modifiers:
-    updated_at: "2026-02-13"
+    updated_at: "2026-10-26"
+    # Generative text models; Embedding 001 Batch has a 0.8 multiplier instead.
     batch_discount_multiplier: 0.5
     long_context_threshold_input_tokens: 200000
     references:
-      - "Some models have higher rates for prompts >200k input tokens."
+      - "Pro models have higher rates for prompts >200k input tokens."
+      - "Applicable Gemini 3 and later non-global endpoints have a 10% premium; not applied here."
+      - "Gemini 4 Argon promotional $2/$10 rates expire 2026-11-30; $4/$20 from 2026-12-01."
+      - "Argon Cyber Permissive and Flash Cyber do not receive those promotions."
+      - "Gemini 3.6/3.7/3.8 Flash promotional rates expire 2026-12-31."
+      - "From 2027-01-01 their global base rates are $1.50 input / $7.50 output."
+      - "Vertex promotions use 50% credits back on net spend; listed net rates are not invoice rates."
+      - "Promotion expiry requires a catalog refresh; calculate_cost does not switch by date."
       - "Some models use modality-specific rates (text/image/video vs audio)."
       - "Grounding and other tool charges are additive and model-dependent."
 
-  # --- Gemini 3 Series ---
+  # --- Current Gemini text-generation models (global base rates) ---
+  gemini-4-argon:
+    input_cost_per_million: 2.00
+    output_cost_per_million: 10.00
+    last_updated: "2026-10-26"
+    tier: "standard"
+    # Promotional net rate through 2026-11-30; $4/$20 from 2026-12-01.
+
+  gemini-4-argon-cyber-permissive:
+    input_cost_per_million: 4.00
+    output_cost_per_million: 20.00
+    last_updated: "2026-10-26"
+    tier: "standard"
+    # Restricted access; the Argon promotion does not apply.
+
+  gemini-3.8-flash-cyber:
+    input_cost_per_million: 1.50
+    output_cost_per_million: 7.50
+    last_updated: "2026-10-26"
+    tier: "standard"
+    # Restricted access; the Flash promotion does not apply.
+
+  gemini-3.8-flash:
+    input_cost_per_million: 0.75
+    output_cost_per_million: 3.75
+    last_updated: "2026-10-26"
+    tier: "standard"
+    # Introductory net rate through 2026-12-31; review before 2027-01-01.
+
+  gemini-3.7-flash:
+    input_cost_per_million: 0.75
+    output_cost_per_million: 3.75
+    last_updated: "2026-10-26"
+    tier: "standard"
+    # Introductory net rate through 2026-12-31; review before 2027-01-01.
+
+  gemini-3.6-flash:
+    input_cost_per_million: 0.75
+    output_cost_per_million: 3.75
+    last_updated: "2026-10-26"
+    tier: "standard"
+    # Introductory net rate through 2026-12-31; review before 2027-01-01.
+
+  gemini-3.5-flash:
+    input_cost_per_million: 1.50
+    output_cost_per_million: 9.00
+    last_updated: "2026-10-26"
+    tier: "standard"
+
+  gemini-3.5-flash-lite:
+    input_cost_per_million: 0.30
+    output_cost_per_million: 2.50
+    last_updated: "2026-10-26"
+    tier: "standard"
+
+  gemini-3.1-flash-lite:
+    input_cost_per_million: 0.25
+    output_cost_per_million: 1.50
+    last_updated: "2026-10-26"
+    tier: "standard"
+
+  gemini-3.1-pro-preview:
+    input_cost_per_million: 2.00
+    output_cost_per_million: 12.00
+    last_updated: "2026-10-26"
+    tier: "standard"
+
+  gemini-3.1-pro-preview-customtools:
+    input_cost_per_million: 2.00
+    output_cost_per_million: 12.00
+    last_updated: "2026-10-26"
+    tier: "standard"
+
+  # --- Earlier Gemini 3 Series ---
   gemini-3-pro-preview:
     input_cost_per_million: 2.00
     output_cost_per_million: 12.00
@@ -440,25 +761,27 @@ google:
   gemini-3-flash-preview:
     input_cost_per_million: 0.50
     output_cost_per_million: 3.00
-    last_updated: "2026-02-13"
+    last_updated: "2026-10-08"
     tier: "standard"
 
   # --- Gemini 2.5 Series ---
   gemini-2.5-pro:
+    cached_input_cost_per_million: 0.125
     input_cost_per_million: 1.25
     output_cost_per_million: 10.00
-    last_updated: "2026-02-13"
+    last_updated: "2026-10-26"
     tier: "standard"
   gemini-2.5-pro-long-context:
     input_cost_per_million: 2.50
     output_cost_per_million: 15.00
-    last_updated: "2026-02-13"
+    last_updated: "2026-10-26"
     tier: "long_context"
 
   gemini-2.5-flash:
+    cached_input_cost_per_million: 0.03
     input_cost_per_million: 0.30
     output_cost_per_million: 2.50
-    last_updated: "2026-02-13"
+    last_updated: "2026-10-26"
     tier: "standard"
   gemini-2.5-flash-preview-09-2025: &gemini_25_flash_preview
     input_cost_per_million: 0.30
@@ -467,9 +790,10 @@ google:
     tier: "standard"
 
   gemini-2.5-flash-lite:
+    cached_input_cost_per_million: 0.01
     input_cost_per_million: 0.10
     output_cost_per_million: 0.40
-    last_updated: "2026-02-13"
+    last_updated: "2026-10-26"
     tier: "standard"
   gemini-2.5-flash-lite-preview-09-2025: &gemini_25_flash_lite_preview
     input_cost_per_million: 0.10
@@ -480,32 +804,33 @@ google:
   gemini-2.5-computer-use-preview-10-2025:
     input_cost_per_million: 1.25
     output_cost_per_million: 10.00
-    last_updated: "2026-02-13"
+    last_updated: "2026-10-26"
     tier: "standard"
   gemini-2.5-computer-use-preview-10-2025-long-context:
     input_cost_per_million: 2.50
     output_cost_per_million: 15.00
-    last_updated: "2026-02-13"
+    last_updated: "2026-10-26"
     tier: "long_context"
 
   # --- Gemini 2.0 Series ---
+  # Vertex AI tariff; Gemini Developer API publishes a different rate.
   gemini-2.0-flash:
-    input_cost_per_million: 0.10
-    output_cost_per_million: 0.40
-    last_updated: "2026-02-13"
+    input_cost_per_million: 0.15
+    output_cost_per_million: 0.60
+    last_updated: "2026-10-26"
     tier: "standard"
 
   gemini-2.0-flash-lite:
     input_cost_per_million: 0.075
     output_cost_per_million: 0.30
-    last_updated: "2026-02-13"
+    last_updated: "2026-10-26"
     tier: "standard"
 
   # --- Embeddings (input-only) ---
   gemini-embedding-001:
     input_cost_per_million: 0.15
     output_cost_per_million: 0.00
-    last_updated: "2026-02-13"
+    last_updated: "2026-10-26"
     tier: "standard"
 
   # --- Defaults for Google ---

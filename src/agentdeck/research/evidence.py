@@ -12,6 +12,7 @@ from typing import Any, Mapping, Sequence, cast
 import yaml
 
 from ._canonical import freeze_json, sha256_file, sha256_json, thaw_json
+from .continuation import validate_study_execution_chain
 from .execution import StudyExecution, StudyRecordReceipt
 from .measure import (
     MeasureDiagnostic,
@@ -19,8 +20,12 @@ from .measure import (
     PreparedMeasure,
     SourceLocator,
     evaluate_measure,
+    _prepare_result,
+    prepare_measure,
 )
-from .study import PreparedStudy, RESEARCH_CONTRACT_VERSION
+from .study import PreparedStudy, RESEARCH_CONTRACT_VERSION, _validate_prepared_study
+
+_FAILED_OUTCOMES = frozenset({"aborted", "unavailable", "execution_error"})
 
 
 @dataclass(frozen=True)
@@ -141,6 +146,7 @@ class Evidence:
     results: tuple[MeasureResult, ...]
     diagnostics: tuple[EvidenceDiagnostic, ...]
     evidence_sha256: str
+    measure_analysis_eligibility: str = "completed_records"
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "cell_ids", tuple(self.cell_ids))
@@ -174,6 +180,11 @@ class Evidence:
                 "measure_sha256": self.measure_sha256,
                 "parameters": thaw_json(self.measure_parameters),
                 "material_environment_sha256": self.material_environment_sha256,
+                **(
+                    {"analysis_eligibility": self.measure_analysis_eligibility}
+                    if self.schema_version >= 2
+                    else {}
+                ),
             },
             "assumptions": list(self.assumptions),
             "derivation_status": self.derivation_status,
@@ -200,6 +211,7 @@ def build_record_corpus(
 ) -> RecordCorpus:
     """Build one explicit Measure-independent Record corpus."""
 
+    _validate_prepared_study(study)
     selected_cells = _selected_cells(study, cell_ids)
     current = bool(study_executions)
     imported = imported_manifest is not None
@@ -222,15 +234,51 @@ def build_record_corpus(
     records = tuple(
         sorted(
             records,
-            key=lambda item: (cell_order[item.cell_id], item.match_index, item.record_sha256),
+            key=lambda item: (cell_order[item.cell_id], item.record_sha256),
         )
     )
     diagnostics: list[EvidenceDiagnostic] = []
     complete = True
+    if current:
+        origin_order = {digest: index for index, digest in enumerate(origin["executions"])}
+        for execution in sorted(
+            study_executions, key=lambda item: origin_order[item.execution_sha256]
+        ):
+            for group in execution.groups:
+                selected_runs = [run for run in group.runs if run.cell_id in selected_cells]
+                if (
+                    not group.complete
+                    and selected_runs
+                    and all(run.complete for run in selected_runs)
+                ):
+                    diagnostics.append(
+                        EvidenceDiagnostic(
+                            "corpus.incomplete-execution-group",
+                            f"ExecutionGroup {group.execution_group_id!r} receipt is incomplete; "
+                            "its selected attempted runs completed",
+                        )
+                    )
+                for run in group.runs:
+                    if run.cell_id in selected_cells and not run.complete:
+                        diagnostics.append(
+                            EvidenceDiagnostic(
+                                "corpus.incomplete-execution",
+                                f"ExecutionGroup {group.execution_group_id!r} run "
+                                f"{run.assembly_run!r} did not complete",
+                            )
+                        )
+    for record in records:
+        outcome = record.payload.get("metadata", {}).get("match", {}).get("outcome")
+        if outcome in _FAILED_OUTCOMES:
+            diagnostics.append(
+                EvidenceDiagnostic(
+                    "corpus.observed-failure", f"Record {record.match_id!r} has outcome {outcome!r}"
+                )
+            )
     for cell_id in selected_cells:
         observed = [item for item in records if item.cell_id == cell_id]
         expected_count = expected[cell_id]
-        observed_slots = [item.match_index for item in observed]
+        observed_slots = sorted(item.match_index for item in observed)
         expected_slots = list(range(expected_count))
         if observed_slots != expected_slots:
             complete = False
@@ -241,7 +289,7 @@ def build_record_corpus(
                 )
             )
     identity = {
-        "schema_version": 1,
+        "schema_version": 2,
         "study_binding": {
             "study_id": study.definition.id,
             "plan_sha256": study.plan_sha256,
@@ -255,7 +303,7 @@ def build_record_corpus(
         "diagnostics": [item.as_dict() for item in diagnostics],
     }
     return RecordCorpus(
-        schema_version=1,
+        schema_version=2,
         study_id=study.definition.id,
         plan_sha256=study.plan_sha256,
         cell_ids=selected_cells,
@@ -270,6 +318,60 @@ def build_record_corpus(
     )
 
 
+def _validate_corpus(corpus: object) -> RecordCorpus:
+    if not isinstance(corpus, RecordCorpus):
+        raise ValueError("Measure requires an identified RecordCorpus")
+    if sha256_json(corpus.identity_payload()) != corpus.corpus_sha256:
+        raise ValueError("RecordCorpus identity does not match its payload")
+    if type(corpus.schema_version) is not int or corpus.schema_version not in {1, 2}:
+        raise ValueError("RecordCorpus schema_version must equal 1 or 2")
+    _validate_unique_records(corpus.records)
+    if corpus.schema_version == 2:
+        observed_complete = all(
+            sorted(record.match_index for record in corpus.records if record.cell_id == cell_id)
+            == list(range(expected))
+            for cell_id, expected in corpus.expected_records.items()
+        )
+        if corpus.complete != observed_complete:
+            raise ValueError("RecordCorpus completeness does not match observed slots")
+    for record in corpus.records:
+        payload_bytes = record.path.read_bytes()
+        if hashlib.sha256(payload_bytes).hexdigest() != record.record_sha256:
+            raise ValueError(f"Record {record.match_id!r} changed after corpus preparation")
+        if json.loads(payload_bytes) != thaw_json(record.payload):
+            raise ValueError(f"Record {record.match_id!r} payload does not match identified bytes")
+    return corpus
+
+
+def _measure_eligibility_diagnostics(
+    corpus: RecordCorpus, analysis_eligibility: str
+) -> tuple[EvidenceDiagnostic, ...]:
+    """Explain input rejection without filtering or transforming any Record."""
+
+    if not corpus.complete:
+        return corpus.diagnostics or (
+            EvidenceDiagnostic("corpus.incomplete", "Record corpus is incomplete"),
+        )
+    if analysis_eligibility == "observed_records":
+        return ()
+    has_failed_records = any(
+        record.payload.get("metadata", {}).get("match", {}).get("outcome") in _FAILED_OUTCOMES
+        for record in corpus.records
+    )
+    if has_failed_records or any(
+        item.code == "corpus.incomplete-execution" for item in corpus.diagnostics
+    ):
+        return (
+            *corpus.diagnostics,
+            EvidenceDiagnostic(
+                "measure.ineligible-observations",
+                "Measure analysis_eligibility=completed_records does not accept "
+                "failed/unavailable Records or incomplete selected runs",
+            ),
+        )
+    return ()
+
+
 def derive_evidence(
     study: PreparedStudy,
     measure: PreparedMeasure,
@@ -279,8 +381,17 @@ def derive_evidence(
 ) -> Evidence:
     """Bind an exact corpus and deterministic MeasureOutput into Evidence."""
 
+    _validate_prepared_study(study)
+    _validate_corpus(corpus)
+    current_measure = prepare_measure(measure.declaration)
+    if current_measure.as_dict() != measure.as_dict():
+        raise ValueError("Prepared Measure identity changed before Evidence derivation")
     if corpus.study_id != study.definition.id or corpus.plan_sha256 != study.plan_sha256:
         raise ValueError("RecordCorpus is not bound to the supplied PreparedStudy")
+    if corpus.cell_ids != _selected_cells(study, corpus.cell_ids) or dict(
+        corpus.expected_records
+    ) != _expected_records(study, corpus.cell_ids):
+        raise ValueError("RecordCorpus scope does not match PreparedStudy")
     authored_assumptions = tuple(assumptions)
     if any(not isinstance(item, str) or not item.strip() for item in authored_assumptions):
         raise ValueError("Evidence assumptions must be non-empty authored strings")
@@ -294,21 +405,21 @@ def derive_evidence(
             for cell in study.definition.cells
         )
     )
-    if corpus.complete:
+    ineligible = _measure_eligibility_diagnostics(corpus, measure.declaration.analysis_eligibility)
+    if not ineligible:
         output = evaluate_measure(measure, corpus)
         status = "complete"
         results = output.results
-        diagnostics = tuple(
-            EvidenceDiagnostic(item.code, item.message) for item in output.diagnostics
+        diagnostics = (
+            *corpus.diagnostics,
+            *(EvidenceDiagnostic(item.code, item.message) for item in output.diagnostics),
         )
     else:
         status = "unavailable"
         results = ()
-        diagnostics = corpus.diagnostics or (
-            EvidenceDiagnostic("corpus.incomplete", "Record corpus is incomplete"),
-        )
+        diagnostics = ineligible
     provisional = Evidence(
-        schema_version=1,
+        schema_version=2,
         research_contract_version=RESEARCH_CONTRACT_VERSION,
         study_id=study.definition.id,
         plan_sha256=study.plan_sha256,
@@ -324,6 +435,7 @@ def derive_evidence(
         measure_id=measure.id,
         measure_sha256=measure.measure_sha256,
         measure_parameters=measure.declaration.parameters,
+        measure_analysis_eligibility=measure.declaration.analysis_eligibility,
         material_environment_sha256=measure.material_environment_sha256,
         assumptions=authored_assumptions,
         derivation_status=status,
@@ -347,8 +459,13 @@ def load_evidence(path: str | Path) -> Evidence:
         payload = json.loads(source.read_text(encoding="utf-8"))
     except (OSError, UnicodeError, json.JSONDecodeError) as exc:
         raise ValueError(f"Evidence artifact could not be read: {exc}") from exc
-    if not isinstance(payload, Mapping) or payload.get("schema_version") != 1:
-        raise ValueError("Evidence schema_version must equal 1")
+    if (
+        not isinstance(payload, Mapping)
+        or type(payload.get("schema_version")) is not int
+        or payload["schema_version"] not in {1, 2}
+    ):
+        raise ValueError("Evidence schema_version must equal 1 or 2")
+    schema_version = payload["schema_version"]
     expected = {
         "schema_version",
         "research_contract_version",
@@ -366,6 +483,29 @@ def load_evidence(path: str | Path) -> Evidence:
     study_value = _load_mapping(payload.get("study"), "study")
     corpus_value = _load_mapping(payload.get("corpus"), "corpus")
     measure_value = _load_mapping(payload.get("measure"), "measure")
+    for location, data, fields in (
+        ("study", study_value, {"id", "plan_sha256", "intent", "cells", "phases"}),
+        (
+            "corpus",
+            corpus_value,
+            {
+                "origin_kind",
+                "origin_identity_sha256",
+                "corpus_sha256",
+                "record_count",
+                "expected_record_count",
+                "complete",
+            },
+        ),
+        (
+            "measure",
+            measure_value,
+            {"id", "measure_sha256", "parameters", "material_environment_sha256"}
+            | ({"analysis_eligibility"} if schema_version >= 2 else set()),
+        ),
+    ):
+        if set(data) != fields:
+            raise ValueError(f"Evidence {location} has an unsupported shape")
     phases_value = study_value.get("phases")
     if not isinstance(phases_value, list) or any(
         not isinstance(item, Mapping) for item in phases_value
@@ -380,6 +520,11 @@ def load_evidence(path: str | Path) -> Evidence:
     diagnostics_value = payload.get("diagnostics")
     if not isinstance(diagnostics_value, list):
         raise ValueError("Evidence diagnostics must be a list")
+    if any(
+        not isinstance(item, Mapping) or set(item) != {"code", "message"}
+        for item in diagnostics_value
+    ):
+        raise ValueError("Evidence diagnostics must contain only code and message")
     diagnostics = tuple(
         EvidenceDiagnostic(
             _load_text(
@@ -397,7 +542,7 @@ def load_evidence(path: str | Path) -> Evidence:
     if not isinstance(corpus_complete, bool):
         raise ValueError("Evidence corpus.complete must be boolean")
     artifact = Evidence(
-        schema_version=1,
+        schema_version=schema_version,
         research_contract_version=_load_text(
             payload.get("research_contract_version"), "research_contract_version"
         ),
@@ -423,6 +568,10 @@ def load_evidence(path: str | Path) -> Evidence:
         measure_parameters=dict(
             _load_mapping(measure_value.get("parameters"), "measure.parameters")
         ),
+        measure_analysis_eligibility=_load_text(
+            measure_value.get("analysis_eligibility", "completed_records"),
+            "measure.analysis_eligibility",
+        ),
         material_environment_sha256=_load_sha(
             measure_value.get("material_environment_sha256"), "measure.material_environment_sha256"
         ),
@@ -432,74 +581,71 @@ def load_evidence(path: str | Path) -> Evidence:
         diagnostics=diagnostics,
         evidence_sha256=_load_sha(payload.get("evidence_sha256"), "evidence_sha256"),
     )
+    _validate_evidence(artifact)
+    return artifact
+
+
+def _validate_evidence(artifact: Evidence) -> None:
+    """Validate the canonical envelope and result contract independently of rendering."""
+    if type(artifact.schema_version) is not int or artifact.schema_version not in {1, 2}:
+        raise ValueError("Evidence schema_version must equal 1 or 2")
+    if artifact.measure_analysis_eligibility not in {"completed_records", "observed_records"}:
+        raise ValueError("Evidence Measure analysis_eligibility is unsupported")
+    if (
+        artifact.schema_version == 1
+        and artifact.measure_analysis_eligibility != "completed_records"
+    ):
+        raise ValueError("Evidence schema 1 requires completed_records eligibility")
+    if artifact.research_contract_version != RESEARCH_CONTRACT_VERSION:
+        raise ValueError("Evidence Research contract version is unsupported")
+    if artifact.study_intent not in {"exploratory", "confirmatory"}:
+        raise ValueError("Evidence study intent is unsupported")
+    if artifact.corpus_origin_kind not in {"imported", "study_execution"}:
+        raise ValueError("Evidence corpus origin is unsupported")
+    if len(set(artifact.cell_ids)) != len(artifact.cell_ids):
+        raise ValueError("Evidence Cells contain duplicates")
+    phase_ids = []
+    for phase in artifact.phases:
+        if set(phase) != {"id", "kind"} or phase["kind"] not in {
+            "preflight",
+            "pilot",
+            "study",
+            "supplemental",
+        }:
+            raise ValueError("Evidence phase has an unsupported shape or kind")
+        phase_ids.append(_load_text(phase["id"], "phase.id"))
+    if not phase_ids or len(set(phase_ids)) != len(phase_ids):
+        raise ValueError("Evidence requires unique non-empty phases")
+    if artifact.corpus_complete and artifact.record_count != artifact.expected_record_count:
+        raise ValueError("Complete Evidence corpus counts do not match")
+    if artifact.derivation_status not in {"complete", "unavailable"}:
+        raise ValueError("Evidence derivation_status is unsupported")
+    if artifact.derivation_status == "complete":
+        if not artifact.corpus_complete or not artifact.results:
+            raise ValueError("Complete Evidence requires a complete corpus and results")
+        if artifact.measure_analysis_eligibility == "completed_records" and any(
+            diagnostic.code in {"corpus.observed-failure", "corpus.incomplete-execution"}
+            for diagnostic in artifact.diagnostics
+        ):
+            raise ValueError("Complete Evidence has observations ineligible for its Measure")
+    elif artifact.results or not artifact.diagnostics:
+        raise ValueError("Unavailable Evidence requires diagnostics and no derived results")
+    identities = []
+    for index, result in enumerate(artifact.results):
+        _load_measure_result(result.as_dict(), index)
+        identities.append((result.metric, sha256_json(result.dimensions)))
+    if len(set(identities)) != len(identities):
+        raise ValueError("Evidence contains duplicate metric/dimensions")
     if sha256_json(artifact.identity_payload()) != artifact.evidence_sha256:
         raise ValueError("Evidence identity does not match its payload")
-    return artifact
 
 
 def _load_measure_result(value: Any, index: int) -> MeasureResult:
     location = f"results[{index}]"
-    data = _load_mapping(value, location)
-    allowed = {
-        "metric",
-        "dimensions",
-        "status",
-        "value",
-        "unit",
-        "support",
-        "sources",
-        "diagnostic",
-        "result_sha256",
-    }
-    if set(data) - allowed:
-        raise ValueError(f"Evidence {location} contains unsupported fields")
-    status = _load_text(data.get("status"), f"{location}.status")
-    if status not in {"available", "unavailable"}:
-        raise ValueError(f"Evidence {location}.status is unsupported")
-    support_count: int | None = None
-    support_unit: str | None = None
-    if "support" in data:
-        support = _load_mapping(data.get("support"), f"{location}.support")
-        if set(support) != {"count", "unit"}:
-            raise ValueError(f"Evidence {location}.support has an unsupported shape")
-        support_count = _load_nonnegative_integer(support.get("count"), f"{location}.support.count")
-        support_unit = _load_text(support.get("unit"), f"{location}.support.unit")
-    sources_value = data.get("sources", [])
-    if not isinstance(sources_value, list):
-        raise ValueError(f"Evidence {location}.sources must be a list")
-    sources = tuple(
-        SourceLocator(
-            _load_sha(
-                _load_mapping(item, f"{location}.sources[{source_index}]").get("record_sha256"),
-                f"{location}.sources[{source_index}].record_sha256",
-            ),
-            _load_text(
-                _load_mapping(item, f"{location}.sources[{source_index}]").get("pointer"),
-                f"{location}.sources[{source_index}].pointer",
-            ),
-        )
-        for source_index, item in enumerate(sources_value)
-    )
-    diagnostic: MeasureDiagnostic | None = None
-    if "diagnostic" in data:
-        diagnostic_value = _load_mapping(data.get("diagnostic"), f"{location}.diagnostic")
-        diagnostic = MeasureDiagnostic(
-            _load_text(diagnostic_value.get("code"), f"{location}.diagnostic.code"),
-            _load_text(diagnostic_value.get("message"), f"{location}.diagnostic.message"),
-        )
-    result = MeasureResult(
-        metric=_load_text(data.get("metric"), f"{location}.metric"),
-        dimensions=dict(_load_mapping(data.get("dimensions"), f"{location}.dimensions")),
-        status=status,
-        value=data.get("value"),
-        unit=_load_optional_text(data.get("unit"), f"{location}.unit"),
-        support_count=support_count,
-        support_unit=support_unit,
-        sources=sources,
-        diagnostic=diagnostic,
-        result_sha256=_load_sha(data.get("result_sha256"), f"{location}.result_sha256"),
-    )
-    if sha256_json(result.identity_payload()) != result.result_sha256:
+    payload = dict(_load_mapping(value, location))
+    declared_hash = _load_sha(payload.pop("result_sha256", None), f"{location}.result_sha256")
+    result = _prepare_result(payload, None)
+    if result.result_sha256 != declared_hash:
         raise ValueError(f"Evidence {location} identity does not match its payload")
     return result
 
@@ -570,17 +716,7 @@ def _current_entries(
     cell_ids: Sequence[str],
     executions: Sequence[StudyExecution],
 ) -> tuple[dict[str, Any], tuple[dict[str, Any], ...]]:
-    if any(execution.plan_sha256 != study.plan_sha256 for execution in executions):
-        raise ValueError("All StudyExecution receipts must share the PreparedStudy plan")
-    all_groups = [
-        group_id for execution in executions for group_id in execution.execution_group_ids
-    ]
-    if len(set(all_groups)) != len(all_groups):
-        raise ValueError("StudyExecution receipts overlap in selected ExecutionGroups")
-    group_order = {group.id: index for index, group in enumerate(study.definition.execution_groups)}
-    ordered = tuple(
-        sorted(executions, key=lambda item: min(group_order[g] for g in item.execution_group_ids))
-    )
+    ordered = validate_study_execution_chain(study, executions)
     origin_payload = {
         "kind": "study_execution",
         "executions": [execution.execution_sha256 for execution in ordered],
@@ -618,15 +754,24 @@ def _imported_entries(
         payload = yaml.safe_load(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeError, yaml.YAMLError) as exc:
         raise ValueError(f"Imported corpus manifest could not be read: {exc}") from exc
-    if not isinstance(payload, Mapping) or payload.get("schema_version") != 1:
+    if (
+        not isinstance(payload, Mapping)
+        or type(payload.get("schema_version")) is not int
+        or payload["schema_version"] != 1
+    ):
         raise ValueError("Imported corpus manifest schema_version must equal 1")
     if set(payload) != {"schema_version", "source", "records"}:
         raise ValueError("Imported corpus manifest must contain schema_version, source, records")
     source = payload.get("source")
     if not isinstance(source, Mapping):
         raise ValueError("Imported corpus source must be a mapping")
-    if not isinstance(source.get("id"), str) or not isinstance(source.get("revision"), str):
+    if any(
+        not isinstance(source.get(key), str) or not source[key].strip()
+        for key in ("id", "revision")
+    ):
         raise ValueError("Imported corpus source requires id and pinned revision")
+    if source["revision"].strip().lower() in {"latest", "head", "main", "master"}:
+        raise ValueError("Imported corpus source requires a pinned immutable revision")
     manifest_hash = sha256_file(path)
     origin_payload = {
         "kind": "imported",
@@ -646,6 +791,10 @@ def _imported_entries(
         if not isinstance(raw, Mapping):
             raise ValueError(f"Imported corpus records[{index}] must be a mapping")
         cell_id = raw.get("cell_id")
+        if cell_id not in cells:
+            raise ValueError(
+                f"Imported corpus records[{index}] references unknown Cell {cell_id!r}"
+            )
         if cell_id not in selected:
             continue
         cell = cells[cell_id]
@@ -693,8 +842,24 @@ def _load_corpus_record(
             f"Record hash mismatch for {path.name}: {expected_hash} != {observed_hash}"
         )
     payload = json.loads(payload_bytes)
-    if not isinstance(payload, Mapping) or str(payload.get("schema_version")) != "2.0":
-        raise ValueError(f"Record {path.name!r} is not current schema 2.0")
+    from agentdeck.core.recorder import Recorder
+
+    Recorder.load_match(path)
+    if (
+        not isinstance(payload, Mapping)
+        or str(payload.get("schema_version")) != Recorder.SCHEMA_VERSION
+    ):
+        raise ValueError(f"Record {path.name!r} is not current schema {Recorder.SCHEMA_VERSION}")
+    for field_name, field_type in (
+        ("events", list),
+        ("final_state", Mapping),
+        ("metadata", Mapping),
+    ):
+        if not isinstance(payload.get(field_name), field_type):
+            raise ValueError(f"Record {path.name!r} has invalid {field_name}")
+    if not isinstance(payload.get("seed"), int) or isinstance(payload.get("seed"), bool):
+        raise ValueError(f"Record {path.name!r} has invalid seed")
+    sha256_json(payload)
     values = {
         "match_id": entry.get("match_id"),
         "cell_id": entry.get("cell_id"),
@@ -718,8 +883,8 @@ def _load_corpus_record(
     if authority == "execution_receipt":
         if not isinstance(context, Mapping) or context.get("match_index") != match_index:
             raise ValueError(f"Record slot does not match receipt for {path.name!r}")
-        if payload.get("seed") != effective_seed:
-            raise ValueError(f"Record effective seed does not match receipt for {path.name!r}")
+    if payload.get("seed") != effective_seed:
+        raise ValueError(f"Record effective seed does not match binding for {path.name!r}")
     relative_path = entry.get("path")
     if not isinstance(relative_path, str) or relative_path.startswith("/"):
         raise ValueError(f"Corpus entry for {path.name!r} has non-portable path")

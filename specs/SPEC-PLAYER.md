@@ -1,12 +1,18 @@
 # SPEC-PLAYER: Three-Phase Player Contract
 
 > Status: Final
-> Version: 1.6.0
-> Last Updated: 2026-09-03
-> Implementation: ✅ Implemented
+> Version: 1.7.0
+> Last Updated: 2026-10-31
+> Implementation: Implemented
 > Audience: Game authors, Player implementers, execution operators
 
 ## 1. Purpose
+- Provider adapters obey `SPEC-LOCAL-SAFETY` LS1–LS3: credential values are
+  excluded from error chains, retry logs and persisted provider captures;
+  redacted payloads identify that limitation rather than claiming exact capture.
+
+Selected template/source and bounded component coverage are specified by
+[SPEC-COMPOSITION-PROVENANCE](SPEC-COMPOSITION-PROVENANCE.md).
 - Define the contract every Player—provider-backed or human-controlled—must satisfy across the three lifecycle phases: **handshake**, **turn decisions**, and **conclusion**.
 - Guarantee deterministic prompt assembly, controller parsing, and metadata capture for reproducible experiments.
 - Provide a configurable structure so researchers can swap templates, controllers, and renderers without touching console flow.
@@ -30,8 +36,8 @@
   - **v1.3.0 change**: Handshake is split into build + execute steps so Console can emit `PLAYER_HANDSHAKE_START` before response acquisition.
   - **v1.2.0 change**: Single `controller` parameter (required) replaces `handshake_controller` plus a separate turn controller. Controller handles all lifecycle phases per SPEC-CONTROLLER.
   - Defaults: `renderer` defaults to `TextRenderer()`.
-  - Default templates:
-    - `handshake_template`: `"You are playing {game_name}.\n\n{game_instructions}\n\n{player_instructions}\n\n{controller_format}\n\n{handshake_controller_format}"` (front-loads all instructions)
+  - Builder fallback templates (a Game-authored handshake takes precedence unless the Player selects an explicit template):
+    - `handshake_template`: `"You are playing {game_name}.\nYour participant name is {player_name}.\n\n{game_instructions}\n\n{player_instructions}\n\nWhen gameplay begins, use this response format:\n{controller_format}\n\nFor this initial acknowledgement:\n{handshake_controller_format}"` (front-loads all instructions)
     - `turn_template`: `"{game_view}\n\n{controller_format}"` (current state plus the decision protocol)
     - `conclusion_template`: `"=== Match Concluded ===\n\n{outcome}\n\nFinal state:\n{game_view}"` (shows outcome and final view)
   - Template parameters accept:
@@ -46,6 +52,9 @@
   - MUST render the handshake template (player override > game default > minimal built-in) and return the exact `PromptBundle` that will be presented to the Player's response source.
   - MUST NOT obtain a response or mutate conversation history.
   - MUST populate `{controller_format}` using `controller.get_format_instructions()` and `{handshake_controller_format}` using `controller.get_handshake_format_instructions()`.
+  - Native composition MUST provide `{player_name}` from `HandshakeContext.player_name`, alongside `game_name`, `game_instructions`, and `player_instructions`. It is the participant identifier, not an inferred Game role, seat number or objective.
+  - Availability does not require inclusion: the selected template chooses whether the identity appears. Explicit `PromptBuilder.bind()` providers retain precedence; custom composition receives the identity through `PromptContext.extras`.
+  - Common instructions are inserted literally. The Player MUST NOT rewrite names or recursively expand placeholders inside those instructions. Arbitrary handshake metadata, opponent rosters, seeds and hidden Game state are not automatically forwarded to template bindings.
 - `execute_handshake(bundle: PromptBundle, context: HandshakeContext) -> HandshakeResponse`
   - MUST obtain a response using `bundle.text`, return raw acknowledgement text, and preserve the exchange in history.
   - MUST NOT validate; console calls `controller.validate_handshake(raw_response, context)` per SPEC-CONTROLLER.
@@ -138,10 +147,10 @@
   - `blocks` *(list)*: Rendered blocks with placeholder metadata for reproducibility.
 - **HandshakeResult** *(returned by controller validate)*: `accepted`, `normalized_response`, `raw_response`, optional `reason`, optional `metadata`.
 - **MatchContext**: Console-managed structure extended with `handshake_completed: bool` plus RNG info.
-- **TurnContext**: Unchanged from previous spec; guarantee that gameplay begins at `turn_number=1`.
+- **TurnContext**: Gameplay begins at `turn_number=1`. Optional `decision_id: str | None = None` identifies a simultaneous decision slot and is serialized only when supplied, preserving sequential shape. Multiple Players may share a phase/turn number; each context remains Player-specific. Policy failures retain the supplied decision identity.
 - **ActionResult.metadata** *(required fields for pricing integration - SPEC-PRICING § 7)*:
   - `usage_info` *(dict, required for LLM players)*: Token usage information
-    - `prompt_tokens` *(int)*: Number of input tokens (prompt, context, system message)
+    - `prompt_tokens` *(int)*: Number of input tokens (prompt, context, instructions)
     - `completion_tokens` *(int)*: Number of output tokens (response)
     - `total_tokens` *(int, optional)*: Sum of prompt + completion tokens
   - `decision_duration` *(float, recommended)*: Time spent on decision in seconds
@@ -169,123 +178,87 @@
 - SHOULD support "virtual handshake" experiments by overriding `execute_handshake()` to return canned responses.
 
 ## 9. Examples
+
 ```python
-# Example 1: Custom player with coaching
+# Example 1: Deterministic custom Player with explicit coaching metadata.
+from dataclasses import replace
+from agentdeck import ActionOnlyController, Player
+
 class AggressiveBot(Player):
     def __init__(self, name: str, *, coaching: str):
-        super().__init__(
-            name=name,
-            controller=ActionOnlyController(),
-            # Handshake includes instructions and coaching
-            handshake_template="{game_instructions}\n{coaching}\n\nRespond 'OK' if ready.",
-            # Turns only include game state and format (coaching remembered from handshake)
-            turn_template="{game_view}\n\n{controller_format}",
-            conclusion_template="{outcome}\n\nReflect on your performance:",
-        )
+        super().__init__(name, controller=ActionOnlyController())
         self.coaching = coaching
 
-    def conclude(self, result, *, match_context):
-        return f"GG! Winner: {result.winner or 'draw'}"
-```
-
-```python
-# Example 1b: LLMPlayer with PROVIDER constant (for pricing integration)
-from agentdeck.players import LLMPlayer
-
-class GPTPlayer(LLMPlayer):
-    """OpenAI GPT player with cost tracking."""
-    PROVIDER = "openai"  # Required for pricing lookups (LP1)
-
-    def __init__(self, name: str, *, model: str = "gpt-4o-mini", **kwargs):
-        super().__init__(name=name, model=model, **kwargs)
+    def build_handshake_bundle(self, context):
+        metadata = {**(context.metadata or {}), "player_instructions": self.coaching}
+        return super().build_handshake_bundle(replace(context, metadata=metadata))
 
     def get_response(self, prompt: str) -> str:
-        # OpenAI Responses API call
-        response = self.client.responses.create(
-            model=self.model,
-            input=[{"role": "user", "content": prompt}],
-            store=False,
-        )
-
-        # Capture usage_info for cost calculation (DS4)
-        usage = getattr(response, "usage", None)
-        self._last_usage_info = {
-            "prompt_tokens": getattr(usage, "input_tokens", 0) if usage else 0,
-            "completion_tokens": getattr(usage, "output_tokens", 0) if usage else 0,
-            "total_tokens": getattr(usage, "total_tokens", 0) if usage else 0,
-        }
-
-        return response.output_text
-
-    def decide(self, game_state: dict, *, turn_context: TurnContext) -> ActionResult:
-        result = super().decide(game_state, turn_context=turn_context)
-
-        # Include usage_info in metadata (DS4, M2)
-        result.metadata["usage_info"] = self._last_usage_info
-
-        return result
+        return "OK" if getattr(self, "_active_phase", None) == "handshake" else "ACTION: ATTACK"
 ```
 
 ```python
-# Example 2: Local human-controlled Player
-from agentdeck.controllers import ActionOnlyController
-from agentdeck.players import HumanPlayer
+# Example 1b: Built-in provider adapter retains LLM custody and accounting.
+from agentdeck import ActionOnlyController, GPTPlayer
+from agentdeck.players.llm_player import LLMPlayer
 
-human = HumanPlayer(
-    name="Diego",
-    controller=ActionOnlyController(),
-)
+assert issubclass(GPTPlayer, LLMPlayer)
+assert GPTPlayer.PROVIDER == "openai"
+# Requires the caller's configured OpenAI access; construction makes no inference.
+player = GPTPlayer("OpenAI participant", model="gpt-4o-mini",
+                   controller=ActionOnlyController(), max_tokens=512)
+```
 
-# The normal Console lifecycle presents handshake and turn prompts on the
-# terminal. Human text still passes through ActionOnlyController and is
-# recorded as the exact raw response.
+Custom provider integrations implement `_initialize_client()` and
+`_make_api_call()` as illustrated in [SPEC-LLM §8](SPEC-LLM.md#8-examples).
+Overriding `get_response()` to call an SDK directly bypasses LLMPlayer's custody,
+retry and accounting implementation.
+
+```python
+# Example 2: Local human-controlled Player.
+from agentdeck import ActionOnlyController, HumanPlayer
+
+human = HumanPlayer(name="Diego", controller=ActionOnlyController())
+# The normal lifecycle presents prompts on the terminal; entered text passes
+# through the Controller and is recorded as the exact response.
 ```
 
 ```python
-# Example 3: Spectator tracking lifecycle events
-class PlayerLifecycleTracker:
-    """Track player interactions across all three phases."""
+# Example 3: Spectators receive payload keyword arguments, plus context.
+from agentdeck import AgentDeck, AgentDeckConfig, FixedDamageGame, MockPlayer, Spectator
 
-    def on_player_handshake_complete(self, event: Event) -> None:
-        data = event.data
-        print(f"[HANDSHAKE] {data['player']} acknowledged: {data['normalized_response']}")
-        print(f"  Accepted: {data['accepted']}")
-        print(f"  Prompt length: {len(data['prompt_text'])} chars")
+class PlayerLifecycleTracker(Spectator):
+    def on_player_handshake_complete(self, player, accepted, normalized_response=None, **kwargs):
+        print("HANDSHAKE", player, accepted, normalized_response)
 
-    def on_player_handshake_abort(self, event: Event) -> None:
-        data = event.data
-        print(f"[HANDSHAKE ABORT] {data['player']} rejected!")
-        print(f"  Reason: {data.get('reason', 'Unknown')}")
+    def on_player_handshake_abort(self, player, reason=None, **kwargs):
+        print("HANDSHAKE ABORT", player, reason)
 
-    def on_gameplay(self, event: Event) -> None:
-        if event.data.get('mechanic') == 'turn_based':
-            action = event.data.get('action')
-            if action:
-                print(f"[TURN {event.context['phase_index']}] {event.data['player']} → {action.action}")
+    def on_gameplay(self, player, action=None, context=None, **kwargs):
+        index = context.get("phase_index") if context else None
+        print("TURN", index, player, getattr(action, "action", action))
 
-    def on_player_conclusion(self, event: Event) -> None:
-        data = event.data
-        print(f"[CONCLUSION] {data['player']}'s reflection:")
-        print(f"  {data['reflection_text']}")
+    def on_player_conclusion(self, player, reflection_text=None, **kwargs):
+        print("CONCLUSION", player, reflection_text)
 
-# Use with AgentDeck
-deck = AgentDeck(game=MyGame(), spectators=[PlayerLifecycleTracker()])
-deck.play(players=[alice, bob])
+config = AgentDeckConfig(run_dir="agentdeck_runs/lifecycle-example", max_turns=2)
+with AgentDeck(game=FixedDamageGame(), session=config,
+               spectators=[PlayerLifecycleTracker()]) as deck:
+    deck.play([MockPlayer("Alice"), MockPlayer("Bob")], matches=1, seed=42)
 ```
 
 ```python
-# Load templates from files (explicit Path objects)
+# Load existing UTF-8 template files using explicit Path objects.
 from pathlib import Path
+from agentdeck import ActionOnlyController, GPTPlayer
 
 player = GPTPlayer(
-    name="FileBot",
-    controller=ActionOnlyController(),  # v1.2.0: single controller
+    name="FileBot", model="gpt-4o-mini", controller=ActionOnlyController(),
     handshake_template=Path("prompts/handshake.txt"),
     turn_template=Path("prompts/turn.md"),
-    conclusion_template=Path("prompts/conclusion.txt")
+    conclusion_template=Path("prompts/conclusion.txt"),
 )
-# Player loads file contents (UTF-8) during initialization
-# Raises FileNotFoundError if path doesn't exist
+# Missing files raise FileNotFoundError during initialization.
 ```
 
 ## 10. Testing Strategy
@@ -302,120 +275,121 @@ player = GPTPlayer(
 
 ### Concrete Test Examples
 
-**Test 1: Handshake build+execute runs exactly once before first turn (HS1-HS3)**
-```python
-def test_handshake_runs_once_before_turn_one():
-    player = MockPlayer("Alice")
-    build_call_count = 0
-    exec_call_count = 0
+The following examples share these imports and use credential-free Players.
 
+```python
+from unittest.mock import patch
+from agentdeck import (
+    ActionOnlyController, AgentDeck, AgentDeckConfig, FixedDamageGame, MockPlayer,
+)
+from agentdeck.core.prompt_builder import PromptBuilder
+from agentdeck.core.types import (
+    HandshakeContext, LifecyclePhase, MatchContext, MatchResult, RenderResult, TurnContext,
+)
+
+def handshake_context(name):
+    return HandshakeContext(
+        match_id="example-match", player_name=name, opponent_names=["Other"],
+        game_name="FixedDamageGame", seed=42,
+        metadata={"game_instructions": "Available actions are ATTACK and POTION."},
+    )
+```
+
+**Test 1: Handshake build+execute runs exactly once before first turn (HS1-HS3)**
+
+```python
+def test_handshake_runs_once_before_turn_one(tmp_path):
+    player = MockPlayer("Alice")
+    sequence = []
     original_build = player.build_handshake_bundle
     original_execute = player.execute_handshake
-    def tracked_build(context):
-        nonlocal build_call_count
-        build_call_count += 1
+    original_decide = player.decide
+    def build(context):
+        sequence.append("build")
         return original_build(context)
-    def tracked_execute(bundle, context):
-        nonlocal exec_call_count
-        exec_call_count += 1
+    def execute(bundle, context):
+        sequence.append("execute")
         return original_execute(bundle, context)
-
-    player.build_handshake_bundle = tracked_build
-    player.execute_handshake = tracked_execute
-
-    # Run match
-    console.run(game, [player], matches=1)
-
-    assert build_call_count == 1, "Handshake build must be called exactly once"
-    assert exec_call_count == 1, "Handshake execute must be called exactly once"
-    # Verify handshake happened before first turn (check event log ordering)
+    def decide(*args, **kwargs):
+        sequence.append("decide")
+        return original_decide(*args, **kwargs)
+    config = AgentDeckConfig(run_dir=str(tmp_path), max_turns=2, monitors=[])
+    with patch.object(player, "build_handshake_bundle", side_effect=build):
+        with patch.object(player, "execute_handshake", side_effect=execute):
+            with patch.object(player, "decide", side_effect=decide):
+                with AgentDeck(game=FixedDamageGame(), session=config) as deck:
+                    deck.play([player, MockPlayer("Other")], matches=1, seed=42)
+    assert sequence.count("build") == sequence.count("execute") == 1
+    assert sequence.index("build") < sequence.index("execute") < sequence.index("decide")
 ```
 
 **Test 2: Prompt metadata fields appear in ActionResult.metadata (DS2)**
+
 ```python
 def test_prompt_metadata_captured():
-    player = GPTPlayer("Bob", controller=ActionOnlyController())  # v1.2.0
-
-    result = player.decide(game_state, turn_context=TurnContext(turn_number=1))
-
-    # DS2: MUST include prompt metadata
-    assert "raw_prompt" in result.metadata or "prompt_text" in result.metadata
-    assert "prompt_blocks" in result.metadata
-    assert "raw_response" in result.metadata or "response_text" in result.metadata
-    assert "controller_metadata" in result.metadata
-
-    # When renderer returns RenderResult, metadata must be stored
-    if "renderer_output" in result.metadata:
-        assert isinstance(result.metadata["renderer_output"], dict)
+    player = MockPlayer("Bob")
+    state = FixedDamageGame().setup(["Bob", "Other"], seed=42)
+    context = TurnContext(match_id="example-match", turn_number=1, turn_index=0,
+                          player="Bob", started_at=0.0, duration=0.0)
+    result = player.decide(state, turn_context=context)
+    assert result.metadata["raw_prompt"]
+    assert result.metadata["prompt_blocks"]
+    assert result.metadata["raw_response"] == "ACTION: ATTACK"
+    assert isinstance(result.metadata["controller_metadata"], dict)
+    assert isinstance(result.metadata["renderer_output"], dict)
 ```
 
 **Test 3: Conclusion hook returns reflections when implemented**
+
 ```python
 def test_conclusion_returns_reflection():
-    class ReflectivePlayer(Player):
+    class ReflectivePlayer(MockPlayer):
         def conclude(self, result, *, match_context):
-            return f"I {'won' if result.winner == self.name else 'lost'}. GG!"
-
+            reflection = f"I {'won' if result.winner == self.name else 'lost'}. GG!"
+            self._record_exchange(f"Match winner: {result.winner or 'draw'}", reflection,
+                                  phase="conclusion", prompt_blocks=[])
+            return reflection
     player = ReflectivePlayer("Carol")
-    match_result = MatchResult(winner="Carol", final_state={}, seed=42)
-
-    reflection = player.conclude(match_result, match_context=MatchContext(...))
-
-    assert reflection is not None
-    assert "won" in reflection or "lost" in reflection
+    result = MatchResult(winner="Carol", final_state={}, events=[], seed=42, metadata={})
+    context = MatchContext(match_id="example-match", players=["Carol", "Other"],
+                           game_name="FixedDamageGame", seed=42)
+    assert player.conclude(result, match_context=context) == "I won. GG!"
 ```
 
 **Test 4: Default handshake validation accepts "OK" (HS6)**
+
 ```python
 def test_default_handshake_validation():
-    player = Player("Dave", controller=ActionOnlyController())
-
-    # Controller has default validate_handshake() that accepts only OK
-    assert player.controller is not None
-
-    # Mock handshake returns "OK"
-    context = HandshakeContext(match_id="test", player_name="Dave", game_name="TestGame")
-    raw_response = "OK"
-
-    result = player.controller.validate_handshake(raw_response, context=context)
-    assert result.accepted == True
+    player = MockPlayer("Dave", controller=ActionOnlyController())
+    result = player.controller.validate_handshake("OK", context=handshake_context(player.name))
+    assert result.accepted is True
 ```
 
 **Test 5: PromptBuilder deterministic substitution (PP1)**
+
 ```python
 def test_prompt_builder_deterministic():
-    builder = PromptBuilder(
-        handshake_template="Hello {game_name}!",
-        turn_template="{game_view}",
-    )
-
-    # Same inputs → same prompt
-    prompt1 = builder.compose(phase="handshake", data={"game_name": "Chess"})
-    prompt2 = builder.compose(phase="handshake", data={"game_name": "Chess"})
-
-    assert prompt1 == prompt2
-    assert prompt1 == "Hello Chess!"
+    builder = PromptBuilder(handshake_template="Hello {game_name}!", turn_template="{game_view}")
+    arguments = dict(phase=LifecyclePhase.HANDSHAKE, render_result=RenderResult(text="", metadata={}),
+                     controller_format="", extras={"game_name": "Chess"})
+    first = builder.compose(**arguments)
+    second = builder.compose(**arguments)
+    assert first.text == second.text == "Hello Chess!"
+    assert first.blocks == second.blocks
 ```
 
 **Test 6: Conversation reset prepares for next match (CS3)**
+
 ```python
 def test_conversation_reset():
-    player = GPTPlayer("Eve", controller=ActionOnlyController())  # v1.2.0
-
-    # Run first match (populate history)
-    context = HandshakeContext(...)
+    player = MockPlayer("Eve")
+    context = handshake_context(player.name)
     bundle = player.build_handshake_bundle(context)
     player.execute_handshake(bundle, context)
-    player.decide(game_state, turn_context=TurnContext(turn_number=1))
-
-    assert len(player._local_history) > 0  # History populated
-
-    # Reset for next match
+    assert len(player._local_history) == 2
     player.reset_conversation()
-
-    assert len(player._local_history) == 0  # History cleared
-    # Templates remain intact
-    assert player.handshake_template is not None
+    assert player._local_history == []
+    assert player.build_handshake_bundle(context).text == bundle.text
 ```
 
 ## 11. Design Rationale
@@ -426,8 +400,8 @@ def test_conversation_reset():
 - The terminal is a default local adapter, not a new execution authority. Injected synchronous readers remain behind the same Player lifecycle, Controller, Recorder, and replay contracts.
 - **Smart defaults (v1.2.0)**:
   - `controller` parameter is required. Controller provides default handshake validation (accepts only `OK`) per SPEC-CONTROLLER.
-  - Default `handshake_template` front-loads ALL instructions (game name, rules, player coaching, gameplay format, acknowledgement format).
-    - Includes: `{game_name}`, `{game_instructions}`, `{player_instructions}` (optional), `{controller_format}`, `{handshake_controller_format}`.
+  - Builder default `handshake_template` includes the supplied common/individual instructions and explicitly separates future gameplay format from the current acknowledgement. Game-authored templates may include a different set of blocks.
+    - Includes: `{player_name}`, `{game_name}`, `{game_instructions}`, `{player_instructions}` (optional), `{controller_format}`, `{handshake_controller_format}`.
     - Researchers can pass `player_instructions` via handshake metadata without reconfiguring templates.
     - When `player_instructions` not provided, placeholder renders as empty string (no template change needed).
   - Default `turn_template` includes `{game_view}` plus `{controller_format}`.
@@ -474,7 +448,7 @@ def test_conversation_reset():
 
 ### Conversation Manager Evolution
 - Should `ConversationManager` support **branching histories** for A/B testing different prompts mid-match?
-- How to support advanced conversation features (system messages, few-shot examples, token budgets)?
+- How to support advanced conversation features (instructions, few-shot examples, token budgets)?
 
 ## 13. References
 
@@ -491,3 +465,11 @@ def test_conversation_reset():
 - [SPEC-LLM.md](./SPEC-LLM.md) (Provider transport and API contracts)
 - [SPEC-PRICING.md](./SPEC-PRICING.md) v1.0.0 (Pricing system integration and metadata requirements)
 - [SPEC-GAME.md](./SPEC-GAME.md) v0.3.0 (Game rules and state management)
+
+## Template provenance amendment — approved 2026-10-27
+
+Player descriptions preserve origin of each configured phase template: default,
+custom or disabled (explicit null conclusion template). Clone preserves these
+origins, including eligibility for a Game handshake override. Effective overrides
+are separate from the configured Player template. Session conclusion policy and
+Game-supplied conclusion prompts remain separate from template availability.

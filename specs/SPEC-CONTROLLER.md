@@ -1,8 +1,8 @@
 # SPEC-CONTROLLER: Unified Controller Contract
 
 > Status: Final
-> Version: 1.5.0
-> Last Updated: 2026-08-14
+> Version: 1.6.0
+> Last Updated: 2026-11-02
 > Implementation: ✅ Complete (src/agentdeck/core/base/controller.py)
 > Audience: Player authors, controller implementers, validation tooling
 
@@ -236,6 +236,29 @@ class ReasoningController(Controller):
 10. **AP2**: On success, `ParseResult.success=True`, `ParseResult.action` contains normalised action; `error` MUST be `None`.
 11. **AP3**: On failure, `ParseResult.success=False`, `ParseResult.error` SHOULD explain the failure, and `normalized_action` SHOULD be `None`.
 11a. **AP4**: `ParseResult.success` reports action resolution. `metadata.contract_satisfied` reports compliance with the entire requested response format. A response with extra text MAY have `success=True` and `contract_satisfied=False`; callers MUST NOT conflate these properties.
+
+**AP5 — Explicit target declarations.** When bound to a Game with nonempty
+`targeted_actions`, the built-in ActionOnly and Reasoning controllers request
+one additional line immediately after the action for those verbs:
+
+```text
+ACTION: ATTACK
+TARGET: GPT-5.4-nano-RC
+```
+
+The Reasoning treatment requests a preceding `REASONING` field as usual.
+The Controller resolves one explicit line-anchored action and, for a targeted
+verb, one explicit line-anchored target. Missing, blank, duplicate or ambiguous
+declarations fail parsing. A target supplied for an untargeted verb also fails
+in this binding. Extra narration alone remains subject to AP4. Preserve the
+target's case, punctuation and interior whitespace in `ParseResult.metadata["target"]`.
+Ordinary identities can be given as plain text. A JSON string literal can
+represent any exact identity including one with surrounding whitespace,
+line breaks or a leading double quote. A malformed quoted value fails parsing.
+Never infer a target from rationale or narration. The Game decides whether a
+syntactically valid target is eligible. Parsing is independent of turn state.
+Rebinding to a Game with no targeted actions restores its existing format and
+parsing behavior.
 
 ### 5.4 Validation & Error Propagation (VF) — **v1.2.0 Semantics**
 12. **VF1**: Controllers with allowed sets MUST honour `casefold` semantics and include the allowed set in metadata.

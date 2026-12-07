@@ -1,22 +1,25 @@
 import json
 import shutil
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 import yaml
 
 from agentdeck import (
+    AssemblyExecutionError,
     PlayerFactory,
     StudyValidationError,
+    StudyExecutionError,
     execute_prepared_assembly,
     execute_prepared_study,
     load_study,
+    load_study_execution,
     prepare_study,
     select_study,
 )
 
 ASSEMBLY_SOURCE = """
-from agentdeck.core.types import ParseFailurePolicy
 from agentdeck import (
     Assembly,
     AssemblyRun,
@@ -25,12 +28,10 @@ from agentdeck import (
     PlayerFactory,
     TurnBasedGame,
 )
+from agentdeck.core.types import ParseFailurePolicy
 
 
 class ObservationGame(TurnBasedGame):
-    def on_action_parse_failure(self, player_name, error, turn_context):
-        return ParseFailurePolicy.ABORT_MATCH
-
     def __init__(self, information_level):
         super().__init__()
         self.information_level = information_level
@@ -69,6 +70,9 @@ class ObservationGame(TurnBasedGame):
 
     def status(self, game_state):
         return GameStatus(is_over=game_state["done"], winner=None)
+
+    def on_action_parse_failure(self, player_name, error, turn_context):
+        return ParseFailurePolicy.ABORT_MATCH
 
 
 def player(name):
@@ -248,6 +252,12 @@ def test_prepare_study_is_portable_stable_and_creates_no_players_or_cache(tmp_pa
 
 def test_prepared_study_identity_is_deeply_immutable(tmp_path):
     provider_source = ASSEMBLY_SOURCE.replace("MockPlayer", "GPTPlayer")
+    # GPTPlayer requires an explicit Controller; MockPlayer supplies its own default.
+    # Keep this immutability fixture valid under constructor-signature validation.
+    provider_source = "from agentdeck import ActionOnlyController\n" + provider_source
+    provider_source = provider_source.replace(
+        '"actions": ["OBSERVE"]', '"controller": ActionOnlyController()'
+    )
     prepared = prepare_study(write_study(tmp_path / "study", assembly=provider_source))
     original = prepared.as_dict()
     assembly = prepared.execution_groups[0].prepared_assembly.assembly
@@ -335,6 +345,62 @@ def test_select_and_execute_study_preserves_exact_record_slots(tmp_path):
     assert receipt["execution_sha256"] == execution.execution_sha256
     assert receipt["record_count"] == 4
     assert receipt["groups"][0]["runs"][0]["records"][0]["cell_id"] == "partial"
+    assert load_study_execution(execution.receipt_path).as_dict() == receipt
+
+    assert receipt["usage"]["coverage"] == receipt["groups"][0]["usage"]["coverage"]
+    assert receipt["usage"]["coverage"]["calls"]["observed"] == 0
+    with pytest.raises(TypeError):
+        group.usage_coverage["calls"]["observed"] = 100
+
+    # Older receipts remain byte-shape compatible; missing coverage is not backfilled.
+    from agentdeck.research._canonical import sha256_json
+
+    legacy = json.loads(json.dumps(receipt))
+    legacy["usage"].pop("coverage")
+    for legacy_group in legacy["groups"]:
+        legacy_group["usage"].pop("coverage")
+    legacy.pop("execution_sha256")
+    legacy["execution_sha256"] = sha256_json(legacy)
+    legacy_path = execution.execution_root / "legacy-execution.json"
+    legacy_path.write_text(json.dumps(legacy), encoding="utf-8")
+    assert load_study_execution(legacy_path).as_dict() == legacy
+
+    malformed = json.loads(json.dumps(receipt))
+    malformed["groups"][0]["usage"]["coverage"]["calls"]["observed"] = True
+    malformed.pop("execution_sha256")
+    malformed["execution_sha256"] = sha256_json(malformed)
+    invalid_path = execution.execution_root / "invalid-coverage.json"
+    invalid_path.write_text(json.dumps(malformed), encoding="utf-8")
+    with pytest.raises(ValueError, match="coverage.*observed.*integer"):
+        load_study_execution(invalid_path)
+
+
+def test_study_preserves_unavailable_assembly_cost_through_save_and_reload(tmp_path, monkeypatch):
+    manifest = write_study(tmp_path / "study")
+    prepared = prepare_study(manifest)
+
+    def incomplete_assembly(*args, **kwargs):
+        execution = execute_prepared_assembly(*args, **kwargs)
+        partial = replace(execution, complete=False, cost_usd=None, known_cost_usd=0.002)
+        raise AssemblyExecutionError("fixture unknown provider outcome", partial)
+
+    monkeypatch.setattr(
+        "agentdeck.research.execution.execute_prepared_assembly", incomplete_assembly
+    )
+    with pytest.raises(StudyExecutionError) as raised:
+        execute_prepared_study(
+            manifest,
+            prepared,
+            select_study(prepared, all_groups=True),
+            output_root=tmp_path / "runs",
+        )
+    execution = raised.value.execution
+    receipt = json.loads(execution.receipt_path.read_text())
+    assert receipt["complete"] is False
+    for usage in (receipt["usage"], receipt["groups"][0]["usage"]):
+        assert usage["cost_usd"] is None
+        assert usage["known_cost_usd"] == 0.002
+    assert load_study_execution(execution.receipt_path).as_dict() == receipt
 
 
 def test_study_selection_is_explicit_and_bound_to_plan(tmp_path):
@@ -507,7 +573,12 @@ def test_prepare_rejects_entrypoint_symlink_that_resolves_outside_package(tmp_pa
     manifest = write_study(root, payload=payload)
     outside = tmp_path / "outside.py"
     outside.write_text(ASSEMBLY_SOURCE, encoding="utf-8")
-    (root / "assembly-link.py").symlink_to(outside)
+    try:
+        (root / "assembly-link.py").symlink_to(outside)
+    except OSError as exc:
+        if getattr(exc, "winerror", None) == 1314:
+            pytest.skip("Windows host does not grant symbolic-link creation")
+        raise
 
     with pytest.raises(StudyValidationError) as captured:
         prepare_study(manifest)

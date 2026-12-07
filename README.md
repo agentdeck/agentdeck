@@ -2,9 +2,62 @@
 
 **The game console for AI agents.**
 
-A research platform for analyzing AI agent behavior through game scenarios.
+An open system for putting AI agents inside explicit game worlds, observing what
+they do, and producing traceable knowledge about their behavior.
 
-[Why Games?](#-why-games) · [Replay](#-run-record-replay) · [Quick Start](#-quick-start) · [Research Arc](docs/research-arc.md) · [Research Artifacts](research/README.md) · [Current Boundary](#current-04-scope-boundary) · [Docs](docs/README.md) · [Examples](examples/README.md) · [Specs](specs/SPEC.md) · [AI-First](#spec-driven-and-ai-first-by-design)
+**AgentDeck 0.5.0.** This version includes simultaneous decision phases,
+BattleGame with static teams, local Ollama execution and offline Record Debug.
+Use the [release and migration notes](https://github.com/agentdeck/agentdeck/blob/v0.5.0/docs/releases/0.5.0.md) for the complete
+compatibility changes and supported recovery boundaries.
+
+The portable distribution supplies its own Python interpreter and versioned
+offline specs. Library installations require Python 3.11 or later. See
+[installation and developer reproduction](https://github.com/agentdeck/agentdeck/blob/v0.5.0/docs/local-first.md) for supported
+targets, exact artifact provenance and native validation requirements.
+Mock examples use no provider credentials. Hosted providers use your credentials
+and billing; Ollama uses a separately provisioned local daemon.
+
+Prepared Sessions preserve configuration and failure evidence before execution.
+Optional interaction contracts bind choices to the actual request and response;
+TypeSafe supplies static structured decisions. Dated pricing distinguishes complete,
+partial and unknown costs. Checkpoint and Study continuation have explicit supported
+boundaries described in the [0.5.0 notes](https://github.com/agentdeck/agentdeck/blob/v0.5.0/docs/releases/0.5.0.md).
+
+`FixedDamageGame` and `VariableDamageGame` retain their historical rules.
+`BattleGame` supports two or more individual combatants or static teams, with
+fixed `attack_damage=20` or seeded variable `attack_damage=(10, 30)`. Teams are
+configured on the Game; each member remains an independent Player:
+
+```python
+from agentdeck import BattleGame, Team
+
+game = BattleGame(
+    max_health=40, attack_damage=20, potion_heal=20, starting_potions=1,
+    teams=[Team("blue", ("model-AO", "partner-RC")),
+           Team("red", ("opponent-AO", "opponent-RC"))],
+)
+# Supply the four independently configured Players with these exact names to
+# AgentDeck(game=game).play(players=[...]). Omit teams for individual combat.
+```
+
+`ATTACK` requires the Player to name any living combatant, including themselves
+or an ally. For example, one decision could read:
+
+```text
+ACTION: ATTACK
+TARGET: opponent-RC
+```
+
+Each Player sees who was targeted on every combatant's most recent action.
+For `POTION` and team-only `HELP`, omit `TARGET`. The actor spends their own
+potion to heal themselves or the displayed next living ally, respectively.
+Team results live in `result.team_outcomes` and
+`metadata.match.team_outcomes` in the Record, without invented individual wins.
+See the [runnable four-Player example](https://github.com/agentdeck/agentdeck/blob/v0.5.0/examples/battle_teams.py),
+[Battle rules](https://github.com/agentdeck/agentdeck/blob/v0.5.0/specs/SPEC-GAME-BATTLE.md) and
+[Teams contract](https://github.com/agentdeck/agentdeck/blob/v0.5.0/specs/SPEC-TEAMS.md).
+
+[Why Games?](#-why-games) · [Replay](#-run-record-replay) · [Quick Start](#-quick-start) · [Research Arc](https://github.com/agentdeck/agentdeck/blob/v0.5.0/docs/research-arc.md) · [Research Artifacts](https://github.com/agentdeck/agentdeck/blob/v0.5.0/research/README.md) · [Scope and Availability](#scope-and-availability) · [Docs](https://github.com/agentdeck/agentdeck/blob/v0.5.0/docs/README.md) · [Examples](https://github.com/agentdeck/agentdeck/blob/v0.5.0/examples/README.md) · [Specs](https://github.com/agentdeck/agentdeck/blob/v0.5.0/specs/SPEC.md) · [AI-First](#spec-driven-and-ai-first-by-design)
 
 ---
 
@@ -17,19 +70,20 @@ Records support.
 
 It is useful when static prompt-response evaluation is not enough. By putting agents inside structured games, AgentDeck makes state, incentives, and resource tradeoffs explicit so behavior is easier to observe, compare, replay, and explain.
 
-![AgentDeck Overview](docs/images/agentdeck-whiteboard-overview.png)
+![AgentDeck Overview](https://raw.githubusercontent.com/agentdeck/agentdeck/v0.5.0/docs/images/agentdeck-whiteboard-overview.png)
 
-## Current 0.4 Scope Boundary
+## Scope and Availability
 
 AgentDeck owns **execution truth**: game state transitions, provider interactions,
 resolved actions, lifecycle events, runtime configuration, costs, recordings, and
 replay. It is intentionally obsessive about making a Record describe what happened.
 
-The current `0.4` source candidate ships this execution kernel plus the redesigned
+AgentDeck 0.5.0 combines this execution kernel with the
 Research path: Study preparation and selected execution, exact Record corpora,
 deterministic Measures, immutable Evidence, and authored Findings with granular
 citations.
-Historical Research remains public under [`research/`](research/README.md), and
+The Agentic Edge is the sole maintained Study reference under
+[`research/`](https://github.com/agentdeck/agentdeck/blob/v0.5.0/research/README.md), and
 the former implementation remains reproducible at the
 [`agentic-edge-research`](https://github.com/agentdeck/agentdeck/tree/agentic-edge-research)
 tag. Historical `agentdeck-research-*` commands are not part of the current API.
@@ -44,15 +98,45 @@ agentdeck study analyze
 agentdeck study report
 ```
 
-The architectural boundary remains strict as Research returns: canonical Records
+The architectural boundary is explicit: canonical Records
 state what happened; deterministic Measures and Evidence are derived separately;
 Findings remain explicit authored interpretations.
 
 New Records preserve the effective Game and Player configuration, a scoped Game
 implementation fingerprint, exact retained conversation selection, provider-native SDK
 arguments and response metadata, retries, stop reasons, costs, and state transitions.
-Built-in Controllers apply only actions explicitly declared in an `ACTION:` field;
+`ActionOnlyController` and `ReasoningController` apply only actions explicitly
+declared in an `ACTION:` field;
 mentions inside reasoning or narration fail closed and remain visible as parse failures.
+`TypeSafeChoiceController` resolves a native structured choice through its own
+declared response contract.
+
+### Simultaneous phases
+
+The following APIs are part of 0.5.0. Use the documentation bundled with the
+installed library or portable runtime when working with another version.
+
+Games can collect simultaneous decisions from one or more Players with
+`SimultaneousGame`. Implement `resolve_actions(state, actions, *, rng)` alongside
+`setup()`, `get_view()`, and `status()`: each Player receives its own filtered
+view of the same state, and the Game applies the complete choice set once.
+Calls may run sequentially; current-phase choices remain private until the
+Game resolves them. `SimultaneousLoop.run_phase()` lets a custom `Game.run()`
+compose single-Player and multiple-Player phases using ordinary Python.
+
+Run the provider-free [simultaneous authoring example](https://github.com/agentdeck/agentdeck/blob/v0.5.0/examples/simultaneous_choices.py):
+
+```sh
+python examples/simultaneous_choices.py --players 3 --rounds 2
+```
+
+It creates six recorded decisions, two joint resolution events, and an offline
+Debug export with exact links between them. A failed collection retains earlier
+decisions without inventing a transition. `decision_count`, observed `turns`,
+and `resolved_phase_count` remain separate; a completed Game with no declared
+winner is not automatically a draw. See the
+[simultaneous mechanic contract](https://github.com/agentdeck/agentdeck/blob/v0.5.0/specs/SPEC-GAME-MECHANIC-SIMULTANEOUS.md) for
+phase composition, limits, explicit skips, retries, and failure behavior.
 
 ---
 
@@ -60,7 +144,19 @@ mentions inside reasoning or narration fail closed and remain visible as parse f
 
 Run AI-agent matches from Python, record every turn as structured artifacts, then replay the decisions in a browser viewer for inspection and storytelling.
 
-![AgentDeck CLI and Replay Viewer](docs/images/agentdeck-cli-plus-replay-viewer.gif)
+Inspect completed Recorder v2 Matches with the offline Debug Viewer:
+
+```sh
+agentdeck debug export record.json --output debug.html
+```
+
+The HTML opens without Python or a server and includes the complete supplied
+Records, including contexts and responses. Treat it as a local technical artifact;
+it is not a redacted public-sharing export. See
+[SPEC-DEBUG-VIEWER](https://github.com/agentdeck/agentdeck/blob/v0.5.0/specs/SPEC-DEBUG-VIEWER.md) for the supported scope and evidence
+contracts.
+
+![AgentDeck CLI and Replay Viewer](https://raw.githubusercontent.com/agentdeck/agentdeck/v0.5.0/docs/images/agentdeck-cli-plus-replay-viewer.gif)
 
 ---
 
@@ -78,7 +174,7 @@ Game scenarios work well because they make the important variables legible:
 
 ## 🔎 Flagship Evidence
 
-The [Agentic Edge study](research/2026-04-27-agentic-edge-strategy-stack/README.md) uses AgentDeck to test whether agent design can overcome model-tier gaps in sequential decision games.
+The [Agentic Edge study](https://github.com/agentdeck/agentdeck/blob/v0.5.0/research/2026-04-27-agentic-edge-strategy-stack/README.md) uses AgentDeck to test whether agent design can overcome model-tier gaps in sequential decision games.
 
 In FixedDamage, the same lower-tier model moves from failure to a tier inversion as the agent wrapper changes:
 
@@ -94,9 +190,11 @@ Study artifacts are mirrored on Hugging Face:
 [dataset + recordings](https://huggingface.co/datasets/agentdeck/agentic-edge-strategy-stack-study) ·
 [curated replay viewer](https://agentdeck-agentic-edge-viewer.static.hf.space/)
 
-The current architecture reproduces the 432 primary/supplemental Matches from
-the pinned public dataset through Study → corpus → Measures → Evidence →
-Findings. See the [reproduction guide](research/2026-04-27-agentic-edge-strategy-stack/reproduction.md).
+The [reproduction guide](https://github.com/agentdeck/agentdeck/blob/v0.5.0/research/2026-04-27-agentic-edge-strategy-stack/reproduction.md)
+binds 432 primary/supplemental Match Records from the pinned public dataset
+through Study → corpus → Measures → Evidence → Findings. It rederives results
+from retained Records; it does not rerun those provider interactions or establish
+coverage of every historical Match in the original study.
 
 ---
 
@@ -107,25 +205,33 @@ Findings. See the [reproduction guide](research/2026-04-27-agentic-edge-strategy
 > **AI-first prompt**: Ask Claude, Codex, or your coding agent:
 > “Learn AgentDeck from the README, create a tiny tic-tac-toe game, run a few matches, then inspect and replay the Records.”
 
-> **Version**: This documentation describes `agentdeck-ai==0.4.0`, including the
-> current execution and Research contracts. Upgrading from `0.2.0` requires
-> migration; see the [0.4.0 release notes](docs/releases/0.4.0.md).
+> **Portable runtime users**: the archive includes AgentDeck and its matching
+> README and specs. Its launcher supports `docs show README.md --kind guides`;
+> developer installation below is only needed when working from source.
+>
+> **Version and availability**: the examples below target 0.5.0. A PyPI install
+> selects the published release; it does not install an unpublished source
+> candidate. For this checkout, use its matching reviewed wheel or
+> `pip install -e '.[dev]'`. Check the installed version with
+> `python -c "from importlib.metadata import version; print(version('agentdeck-ai'))"`.
+> The [migration notes](https://github.com/agentdeck/agentdeck/blob/v0.5.0/docs/releases/0.5.0.md) describe compatibility changes.
+
 
 ### Installation
 
 **PyPI stable install:**
 ```bash
-# Install the version documented here
-pip install agentdeck-ai==0.4.0
+# Latest release on PyPI
+pip install agentdeck-ai
 
 # With provider SDKs
-pip install agentdeck-ai[openai]      # OpenAI SDK
-pip install agentdeck-ai[anthropic]   # Anthropic SDK
-pip install agentdeck-ai[google]      # Google Gen AI SDK (Vertex mode)
-pip install agentdeck-ai[providers]   # All provider SDKs
+pip install "agentdeck-ai[openai]"      # OpenAI SDK
+pip install "agentdeck-ai[anthropic]"   # Anthropic SDK
+pip install "agentdeck-ai[google]"      # Google Gen AI SDK (Vertex mode)
+pip install "agentdeck-ai[providers]"   # All SDKs in the installed release
 
 # Development install
-pip install agentdeck-ai[dev]
+pip install "agentdeck-ai[dev]"
 ```
 
 **Source install (for contributors):**
@@ -135,7 +241,53 @@ cd agentdeck
 pip install -e ".[dev]"
 ```
 
-### Your First Run
+The 0.5.0 distribution also provides `ollama` and `typesafe` extras;
+`providers` includes both. Install optional SDKs only for the Players you use.
+
+### Local Ollama
+
+From this checkout, install the optional client with `pip install '.[ollama]'`.
+With the Ollama daemon running and the desired text model already installed,
+pass this Player to the same Game, Assembly and Recorder as other Players:
+
+```python
+from agentdeck import ActionOnlyController, OllamaPlayer
+
+player = OllamaPlayer("Llama3.2-3B-AO", model="llama3.2:3b", controller=ActionOnlyController())
+```
+
+The default endpoint is `http://127.0.0.1:11434`. The adapter supports
+synchronous text chat with a loopback daemon and requires no API key. The
+daemon chooses the inference backend. Records preserve returned token counts
+and report total cost as unknown when an applicable tariff is unavailable.
+
+### Your First Run Without a Provider
+
+```python
+from agentdeck import AgentDeck, AgentDeckConfig, FixedDamageGame, MockPlayer
+
+config = AgentDeckConfig(seed=42, log_level=None)
+with AgentDeck(game=FixedDamageGame(), session=config) as deck:
+    results = deck.play(
+        [MockPlayer("Alice", actions=["ATTACK"]),
+         MockPlayer("Bob", actions=["ATTACK"])],
+        matches=1,
+    )
+    record_directory = deck.session.record_directory
+
+print(results.win_rates)
+print(record_directory)
+```
+
+This deterministic example creates canonical Records and file logs without
+provider SDKs, credentials or network requests. `log_level=None` suppresses the
+framework console logger while preserving the default `info.log` and `debug.log`.
+
+### Run with a Hosted Provider
+
+Install the selected SDK extra and configure its credentials before constructing
+the Player. This example makes real provider requests.
+
 ```python
 from agentdeck import (
     ActionOnlyController,
@@ -177,7 +329,7 @@ with AgentDeck(game=game) as deck:
     results = deck.play(
         players=players,
         matches=1,
-        seed=42,  # Reproducible!
+        seed=42,  # Seeded framework RNG; provider responses may vary
     )
 
 # 4. Inspect the factual outcome summary
@@ -185,10 +337,17 @@ print(f"Win rates: {results.win_rates}")
 ```
 
 > 🔒 **Models are explicit**  
-> Provider-backed players never fall back to defaults; pass `model=` for every GPT/Claude/Gemini player.
+> Pass the intended model as `model=` when constructing a provider-backed Player.
+>
+> **Player instructions**
+> Use `instructions="..."` for optional guidance separate from conversation messages.
+> AgentDeck maps it to OpenAI Responses `instructions`, Anthropic `system`,
+> Gemini `system_instruction`, or an Ollama `system` message. Existing `prompt=` callers remain supported as an
+> alias. Game rules and phase-specific response formats still use the existing
+> prompt templates. See [SPEC-LLM](https://github.com/agentdeck/agentdeck/blob/v0.5.0/specs/SPEC-LLM.md).
 >
 > ℹ️ **Provider credentials**  
-> Set the provider-specific environment variables before running examples (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, and `VERTEX_PROJECT_ID`/`VERTEX_LOCATION` for Gemini). For Gemini on Vertex, AgentDeck also supports `GOOGLE_APPLICATION_CREDENTIALS_B64` for base64-encoded service-account JSON. Start from [`.env.example`](./.env.example) for local setup.
+> Hosted provider examples use the corresponding environment variables (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, and `VERTEX_PROJECT_ID`/`VERTEX_LOCATION` for Gemini). For Gemini on Vertex, AgentDeck also supports `GOOGLE_APPLICATION_CREDENTIALS_B64` for base64-encoded service-account JSON. Start from [`.env.example`](https://github.com/agentdeck/agentdeck/blob/v0.5.0/.env.example) for local setup. The Ollama Player uses no credential environment variables.
 
 > 📝 **`.env` loading policy**  
 > AgentDeck does not auto-load `.env` at the library level. Source it in your shell or load it in your entry script.
@@ -196,7 +355,7 @@ print(f"Win rates: {results.win_rates}")
 > `set -a; source .env; set +a`
 
 > ✅ **First real provider-backed run**
-> Start with `matches=1` so you can confirm credentials, recordings, and replay before scaling up.
+> Start with `matches=1` to check the selected provider connection, the resulting Record and its replay.
 
 > 🎮 **FixedDamageGame information level**
 > `information_level="full"` shows both players' HP and potion counts.
@@ -213,8 +372,11 @@ print(f"Win rates: {results.win_rates}")
 3. `examples/minimal_experiment.py` — run the smallest real provider-backed experiment
 4. `examples/prepared_assembly.py` — seal a complete composition before execution
 5. `examples/spectator_example.py` and `examples/replay_minimal.py` — add monitoring and replay workflows
+6. The Agentic Edge [reproduction guide](https://github.com/agentdeck/agentdeck/blob/v0.5.0/research/2026-04-27-agentic-edge-strategy-stack/reproduction.md) — derive Evidence and Findings from the pinned historical Records
 
-For the full ladder, see [examples/README.md](examples/README.md).
+For the full ladder, provider requirements and the new teams/simultaneous examples,
+see [examples/README.md](https://github.com/agentdeck/agentdeck/blob/v0.5.0/examples/README.md). These scripts teach framework contracts;
+The Agentic Edge remains the maintained Research reference.
 
 ### Prepare, Inspect, Then Execute an Exact Composition
 
@@ -225,12 +387,12 @@ provider. After an external authority accepts the returned identity,
 `execute_prepared_assembly()` reloads it, rejects any change before Player
 construction, and executes every declared run through `AgentDeck.play`.
 
-See [`examples/prepared_assembly.py`](examples/prepared_assembly.py) and
-[`SPEC-ASSEMBLY`](specs/SPEC-ASSEMBLY.md).
+See [`examples/prepared_assembly.py`](https://github.com/agentdeck/agentdeck/blob/v0.5.0/examples/prepared_assembly.py) and
+[`SPEC-ASSEMBLY`](https://github.com/agentdeck/agentdeck/blob/v0.5.0/specs/SPEC-ASSEMBLY.md).
 
 ### Walkthroughs & Docs
 - Build your first game + replay tour: `examples/first_game_walkthrough.py`
-- Examples index: [examples/README.md](examples/README.md)
+- Examples index: [examples/README.md](https://github.com/agentdeck/agentdeck/blob/v0.5.0/examples/README.md)
 
 ### Artifacts (Recordings + Logs)
 
@@ -243,6 +405,24 @@ configured `run_dir`):
 Tip: open `batch_<batch_id>.json` first for the high-level batch summary, then open `match_*.json`
 for the full audit trail, replay source, prompts, raw responses, parsed actions, costs, and event
 timeline.
+
+### Quiet Console, Preserved Evidence
+
+Use the native configuration rather than redirecting or disabling logging:
+
+```python
+from agentdeck import AgentDeckConfig, LogLevel
+
+config = AgentDeckConfig(log_level=None, monitors=[])
+# Keep default log_file_levels=None: info.log + debug.log still exist.
+# Use LogLevel.INFO or LogLevel.DEBUG when console logging is wanted.
+```
+
+`monitors=[]` disables automatic parallel progress output. Explicit progress
+spectators, custom observers and your own `print()` calls have their own output.
+Quiet mode leaves Recorder output, provider-call custody and failure propagation
+unchanged. Log-level strings such as `"warning"`, `"info"` and `"debug"` are not
+configuration values; use the `LogLevel` enum or `None`.
 
 ### Parallel Execution (Workload-Dependent Speedups)
 ```python
@@ -263,7 +443,7 @@ with AgentDeck(game=game, session=config) as deck:
 # ProgressMonitor is auto-attached when concurrency > 1 (unless monitors=[] is provided)
 ```
 > Performance depends on provider rate limits and workload. For a determinism + concurrency comparison,
-> see [`examples/test_parallel_execution.py`](examples/test_parallel_execution.py).
+> see [`examples/test_parallel_execution.py`](https://github.com/agentdeck/agentdeck/blob/v0.5.0/examples/test_parallel_execution.py).
 
 ---
 
@@ -287,7 +467,7 @@ AgentDeck follows a **gaming console metaphor** with clean separation of concern
 
 ### Single Turn Flow
 
-![Single Turn Flow](docs/images/agentdeck-whiteboard-single-turn-flow.png)
+![Single Turn Flow](https://raw.githubusercontent.com/agentdeck/agentdeck/v0.5.0/docs/images/agentdeck-whiteboard-single-turn-flow.png)
 
 ### Core Components
 
@@ -295,18 +475,19 @@ AgentDeck follows a **gaming console metaphor** with clean separation of concern
 - Required properties: `instructions`, `allowed_actions`, `default_handshake_template`
 - Core methods: `setup()`, `get_view()`, `update()`, `status()`
 - State is JSON-serializable dicts (no complex objects)
-- Examples: [FixedDamageGame](src/agentdeck/games/examples/fixed_damage/) and
-  [ArchivistChoiceGame](src/agentdeck/games/examples/archivist_choice.py)
+- Examples: [FixedDamageGame](https://github.com/agentdeck/agentdeck/tree/v0.5.0/src/agentdeck/games/examples/fixed_damage) and
+  [ArchivistChoiceGame](https://github.com/agentdeck/agentdeck/blob/v0.5.0/src/agentdeck/games/examples/archivist_choice.py)
 
 **Players** are configured actors making decisions
 - Three-phase lifecycle: Handshake → Turn → Conclusion
-- Built-in: `GPTPlayer`, `ClaudePlayer`, `GeminiPlayer`, `HumanPlayer`, `MockPlayer`
+- Built-in Players include `GPTPlayer`, `ClaudePlayer`, `GeminiPlayer`, `OllamaPlayer`, `TypeSafePlayer`, `HumanPlayer` and `MockPlayer`.
 - `HumanPlayer` provides synchronous local play with the same Controller, Record, and replay path
 - Composable prompt templates via `PromptBuilder`
 
 **Controllers** parse Player responses into actions
 - `ActionOnlyController` - extracts single action token
 - `ReasoningController` - extracts reasoning + action
+- `TypeSafeChoiceController` - resolves a structured choice among static Game actions
 - Handshake validation is built into the base `Controller` (default accepts exactly `OK`)
 
 **Renderers** format game state for Player consumption
@@ -343,7 +524,10 @@ with AgentDeck(game=game, spectators=[
 ```
 
 ### 2. Complete Recording & Replay
-Every match is automatically recorded with full metadata:
+The default Recorder writes canonical Match and Batch artifacts. Interrupted or
+failed work retains the available evidence with its actual status; a required
+recording failure is an execution failure, not a successful unrecorded Match:
+
 
 ```python
 from pathlib import Path
@@ -362,10 +546,14 @@ with AgentDeck(game=game) as deck:
     deck.replay(path=match_path, spectators=[MatchReporter()], speed=0.0)
 ```
 
-**Replay Parity Guarantee**: Replay emits identical event stream as live execution, including complete three-phase lifecycle (handshake → gameplay → conclusion).
+Replay emits the events present in a valid Recorder v2 Match in recorded order,
+with their recorded payloads. It does not rerun the Game or call a Player, and
+it does not invent gameplay or conclusions missing from an incomplete Match.
+See [the replay contract](https://github.com/agentdeck/agentdeck/blob/v0.5.0/specs/SPEC-REPLAY.md) for lifecycle events and timing.
 
 ### 3. Reproducible Execution
-Seeding makes **game-level randomness** reproducible (player ordering, RNG) and guarantees recording/replay parity.
+Seeding makes **game-level randomness** reproducible (player ordering, RNG).
+Replay reconstructs recorded facts from the canonical event stream.
 However, **LLM outputs are not guaranteed to be deterministic across runs**, even with a fixed seed.
 
 ```python
@@ -394,11 +582,16 @@ This provides rich canonical data for downstream behavioral analysis.
 
 ## 📚 Documentation
 
-- **[Documentation Index](docs/README.md)** - Main docs entry point
-- **[CONTRIBUTING.md](CONTRIBUTING.md)** - Workflow, local setup, tests
-- **[Specs](specs/SPEC.md)** - Specification index (source of truth)
-- **[Examples](examples/README.md)** - Runnable examples and tutorials
-- **[Security Policy](SECURITY.md)** - Vulnerability reporting process
+- **[Documentation Index](https://github.com/agentdeck/agentdeck/blob/v0.5.0/docs/README.md)** - Main docs entry point
+- **[CONTRIBUTING.md](https://github.com/agentdeck/agentdeck/blob/v0.5.0/CONTRIBUTING.md)** - Workflow, local setup, tests
+- **[Specs](https://github.com/agentdeck/agentdeck/blob/v0.5.0/specs/SPEC.md)** - Specification index (source of truth)
+- **[Examples](https://github.com/agentdeck/agentdeck/blob/v0.5.0/examples/README.md)** - Runnable examples and tutorials
+- **[Preparation and Configuration](https://github.com/agentdeck/agentdeck/blob/v0.5.0/docs/preparation-and-configuration.md)** - inspect a composition and reserve its Session before execution
+- **[Recording Recovery](https://github.com/agentdeck/agentdeck/blob/v0.5.0/docs/recording-recovery.md)** - inspect interrupted evidence without repeating inference
+- **[Checkpoint and Continuation](https://github.com/agentdeck/agentdeck/blob/v0.5.0/docs/checkpoint-and-continuation.md)** - supported durable boundaries and never-attempted runs
+- **[TypeSafe](https://github.com/agentdeck/agentdeck/blob/v0.5.0/docs/typesafe.md)** - optional structured-choice Player and its limits
+- **[0.5.0 Release Notes](https://github.com/agentdeck/agentdeck/blob/v0.5.0/docs/releases/0.5.0.md)** - new mechanics, contracts, structured pricing and migration
+- **[Security Policy](https://github.com/agentdeck/agentdeck/blob/v0.5.0/SECURITY.md)** - Vulnerability reporting process
 
 ---
 
@@ -424,7 +617,7 @@ AgentDeck is therefore designed to be legible to both humans and AI agents, trea
 
 ## 📝 License
 
-MIT License (see [LICENSE](LICENSE)).
+MIT License (see [LICENSE](https://github.com/agentdeck/agentdeck/blob/v0.5.0/LICENSE)).
 
 ---
 

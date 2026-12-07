@@ -1,12 +1,28 @@
 # SPEC-RECORDER: Match Recording & Persistence Contract
 
+Coverage, outcome denominators and delivery health are refined by
+[SPEC-RECORDING-INTEGRITY](SPEC-RECORDING-INTEGRITY.md).
+
+Selected templates and loaded sources follow
+[SPEC-COMPOSITION-PROVENANCE](SPEC-COMPOSITION-PROVENANCE.md). Preserve observed
+composition verbatim with lifecycle/gameplay events; missing historical fields
+do not acquire a current default.
+
 > Status: Final
-> Version: 2.6.0
-> Last Updated: 2026-09-03
-> Implementation: Complete
+> Version: 2.10.1
+> Last Updated: 2026-11-01
+> Implementation: Implemented
 > Audience: Core contributors, data analysts, replay implementers
 
 ## 1. Purpose
+- Preparation extension: [SPEC-PREPARATION-CONFIGURATION](SPEC-PREPARATION-CONFIGURATION.md)
+  defines the additive Console-owned `metadata.execution_configuration` snapshot.
+  Its PC16 also adds `metadata.plan_sha256` and `metadata.run_name` to prepared
+  Batch and Match Records alongside `session_id`. Direct/historical Records do
+  not acquire fabricated preparation identities. No Research schema is changed.
+  PC17–PC20 defines the adjacent `schema_type="session"` Record, owned by
+  SessionContext independently of Recorder/spectator success. Its Batch IDs
+  identify begun Batches; they do not certify that a Batch Record was written.
 - Define the contract for recording match data, events, and metadata to persistent storage for analysis and replay.
 - Ensure comprehensive data capture including gameplay events, API usage, player configurations, game settings, and environmental context for reproducible research.
 - Specify atomic write semantics, schema versioning, and normalization rules so recordings remain consistent across AgentDeck versions.
@@ -64,7 +80,13 @@ class BatchRecording:
     match_refs: List[Dict[str, Any]] = field(default_factory=list)
 ```
 
-**Guarantees**: Aggregates match references and batch-level statistics. Written once at `BATCH_END`. The `schema_type` field distinguishes batch recordings from match recordings per SV1. Batch recordings remain at schema version "1.0" (no changes in v1.1). Match references MUST surface each match's `player_summaries` so batch files provide the same provenance.
+**Guarantees**: Aggregates match references and batch-level statistics. Persisted
+at `BATCH_START`, updated as Match start/end events are delivered, and finalized
+on observed `BATCH_END`. [Recording recovery](SPEC-RECORDING-RECOVERY.md) defines
+the separately versioned lifecycle, distinct counters, terminal byte hashes and
+offline inspection. The outer batch schema stays "1.0". Match references MUST
+surface each match's `player_summaries`. An open snapshot is inconclusive, and
+parallel worker events may not yet have reached the Recorder.
 
 ### APIUsageTracker (Internal)
 
@@ -188,7 +210,7 @@ Late-binding helper for attaching session context after construction.
 
 #### on_match_end(result: MatchResult, context=None)
 - Finalizes match recording with `winner`, `final_state`, `seed`, `ended_at` timestamp.
-- MUST persist any failure metadata supplied by console (e.g., `metadata["outcome"] = "aborted"`, `policy_outcome`). An unexpected execution failure after MATCH_START uses `outcome=execution_error`, preserves observed state/events and original error type/message, and invents no winner or unobserved action. Progressive worker observations may be replayed to the Recorder after the worker terminates; every available started-worker artifact MUST be replayed even when another worker fails.
+- MUST persist any failure metadata supplied by console (e.g., `metadata["outcome"] = "aborted"`, `policy_outcome`).
 - Invokes collector `on_match_end()` hooks and merges results into `collector_data`.
 - Appends match reference to current batch (if batch active).
 - **MUST perform final atomic flush** before clearing `current_match`.
@@ -218,9 +240,11 @@ Load match JSON from disk and normalize structure.
 4. **PP4**: MUST preserve event emission timestamps/durations from lifecycle/gameplay events (do not replace with flush-time placeholders).
 
 ### 6.2 Atomic Writes & File Safety (AW)
-4. **AW1**: MUST use atomic file replacement (write to temp file, `os.replace()`) to prevent corruption from crashes or concurrent writes.
+4. **AW1**: MUST publish complete JSON atomically. Initial publication MUST refuse an existing target, including a concurrent initial publisher. Only progressive/final writes of the already open Match lifecycle use atomic replacement (write to temp file, `os.replace()`).
 5. **AW2**: MUST create parent directories (`os.makedirs`) before atomic write attempts.
 6. **AW3**: MUST generate deterministic filenames (`{match_id}.json`, `batch_{batch_id}.json`) within resolved output directory.
+6a. **AW4**: MUST reject an existing Match or batch target with `FileExistsError` before opening a new lifecycle, activating it or invoking collectors. Rejected lifecycle events MUST NOT write to another Record or enter a later Match through the pre-match buffer. The Recorder remains usable for a fresh target. Progressive writes of a successfully opened Match retain AW1 replacement semantics.
+6b. **AW5**: Batch publication at `BATCH_END` MUST refuse a target created since batch opening. An ending batch ID MUST match the open batch ID and MUST NOT redirect its artifact. The supported ownership boundary is one Recorder lifecycle per target; this does not promise overlapping lifecycles on one instance or recovery after external file deletion/replacement.
 
 ### 6.3 Schema Versioning (SV)
 7. **SV1**: MUST tag all recordings with `schema_version` field (currently `"2.0"` for match recordings with canonical event payloads, `"1.0"` for batch recordings) and `schema_type` field (`"match"` or `"batch"`).
@@ -234,7 +258,7 @@ Load match JSON from disk and normalize structure.
 10c. **MC1c**: `player_order` MUST be stored as the list of original input indices in effective play order (for example, `[1, 0]` means original player 1 is first, original player 0 is second). `first_player` captures the actual first actor for the recorded match and MUST include both the original `index` and the in-order `ordered_index`.
 11. **MC2**: MUST capture environment metadata: `agentdeck_version`, `python_version`, and scoped `git_info` for the process working-directory repository. Dirty status includes tracked and untracked files and MUST NOT be presented as Game identity.
 12. **MC3**: MUST capture complete effective Player descriptors through `player_configs`, including type/module, model/provider, generation config, retry and context policies, Controller, Renderer, and lifecycle templates. Credentials and API-key fragments MUST NOT be recorded.
-12a. **MC3a**: `player_summaries[].total_cost` MUST reflect finalized per-match player costs after `on_match_end()` when `metadata.match.player_costs` is available.
+12a. **MC3a**: `player_summaries[].total_cost` MUST reflect finalized per-match player costs, including unavailable totals, after `on_match_end()` when `metadata.match.player_costs` is available. `known_total_cost` retains the corresponding `player_known_costs` subtotal when supplied; missing historical subtotals are not fabricated.
 12b. **MC3b**: `Recorder.on_match_start()` MUST receive `context["batch_id"]`; missing batch context is invalid for the current schema.
 13. **MC4**: MUST capture the effective Game descriptor separately from `metadata.game_version`, which identifies implementation bytes and assurance scope.
 14. **MC5**: MUST capture batch context: `session_id`, `matches_planned`, `matches_completed`, `seeds_used` (list of all per-match seeds), and batch-level `fairness_policy` when supplied by Console.
@@ -248,7 +272,7 @@ Load match JSON from disk and normalize structure.
 ### 6.6 API Usage & Collectors (UC)
 19. **UC1**: MUST extract `usage_info` from `event.data["interaction"]["usage_info"]` during `on_gameplay()` when present.
 20. **UC2**: MUST aggregate per-match totals: `total_calls`, `total_tokens`, `total_cost`, `average_latency_ms`, `models_used`.
-21. **UC3**: MUST include `api_usage_summary` in match recordings when usage data is present.
+21. **UC3**: MUST include `api_usage_summary` in match recordings when usage data is present. Cost aggregates preserve unavailable totals and a separately summed `known_total_cost`; numeric zero denotes known zero, following SPEC-PRICING.
 22. **UC4**: MUST invoke collector hooks (`on_match_start`, `on_gameplay`, `on_match_end`) in registration order when collectors configured.
 23. **UC5**: MUST namespace collector outputs by class name (dedupe via suffix) to avoid collisions in `collector_data`.
 24. **UC6**: MUST tolerate collector errors without destabilizing recording (errors logged but not propagated).
@@ -278,6 +302,10 @@ Recorder v2.0 serializes events in the shape emitted by Core. It MUST NOT reshap
 30b. **RPA1 Provider Call Preservation**: Provider-backed lifecycle and gameplay events MUST persist `provider_call` without structural reshaping, including context selection, composed messages, SDK request, SDK response, and all attempts.
 30c. **RPA2 Honest Absence**: `provider_call` is optional for historical and non-provider Players. Recorder MUST NOT reconstruct it from logs, templates, or neighboring events.
 30d. **RPA3 Attempt Attribution**: Retry counts and timings remain correlated with `provider_call.attempts`; successful completion MUST NOT erase failed attempts.
+
+When `api_usage_summary.total_tokens` is unavailable, `known_total_tokens` preserves the observed subtotal. For each distinct call, use its reported total when available, otherwise sum the available disjoint input and output quantities. Cache and reasoning subsets are already included in those quantities. An unreported side stays unknown.
+
+30e. **RPA4 Committed response without a usable projection.** A provider may return a response that cannot yield an answer for a lifecycle phase. On the resulting execution failure the standalone Record must retain the exact committed `provider_call` and its `usage_info` together under `metadata.match.failed_provider_response`. The call includes its phase, SDK return and projection error. Count its usage once by call ID across terminal evidence, events and recoverable journal entries. This optional evidence is sufficient to inspect the return in the offline Debug and replay without creating a gameplay action or overwriting a previously committed Game result. Historical Records need no migration.
 
 **Normalized Prompt Payload**:
 
@@ -348,7 +376,7 @@ For `GAMEPLAY`, Recorder stores prompt and response metadata under the canonical
 - **Unsupported schema_version**: Raise `ValueError` stating the exact expected version.
 - **Collector exceptions**: Log error but continue recording (collectors are optional extensions).
 - **Missing `usage_info` in metadata**: Silently skip API usage tracking (not all players provide usage data).
-- **Concurrent writes**: Atomic replacement prevents corruption (last write wins).
+- **Concurrent writes**: Initial publication refuses an existing destination atomically; a preflight existence check alone is insufficient. Atomic replacement is reserved for the already open Match lifecycle. A new lifecycle never overwrites an existing Record or batch. Rejected events are isolated from later Matches (AW4–AW5).
 - **Mid-match crashes**: Progressive flushing ensures partial data is recoverable.
 - **Missing match_id**: Normalize to filename stem in `load_match()`.
 - **Git metadata failures**: Capture `None` opportunistically rather than raising exceptions.
@@ -765,3 +793,43 @@ For perfect reproducibility, recordings MUST capture:
 - `SPEC-GAME.md` (game configuration, `information_level`, `allowed_actions`, parse-failure policy hook)
 - `SPEC-REPLAY.md` (Replay requirements using canonical event payloads)
 - Implementation: `src/agentdeck/core/recorder.py`
+
+## Inspection metadata amendment — approved 2026-10-27
+
+- New Records preserve resolved execution_config (max_turns, concurrency, conclusion
+  policy) at Match start from the bound session. Defaults are captured as effective
+  values; caller/default origin is unknown unless explicitly retained by the API.
+- Player descriptions preserve configured templates and their recorded origins.
+  Match descriptions may additionally preserve an effective Game handshake override.
+  Do not infer enablement from a missing historical phase or template alone.
+- Native provider_usage, normalized usage_breakdown and cost_breakdown survive
+  event recording unchanged. API usage summaries aggregate categories and known
+  cost subtotals with coverage and distinct call identity, per SPEC-PRICING §13.
+
+Resolved execution settings are carried by MATCH_START. Recorder and Replay
+preserve that payload rather than reading the current session to fill historical
+gaps. A Record without execution_config remains without it during replay.
+
+## Simultaneous structural persistence
+
+Recorder persists PHASE_RESOLVED verbatim and progressively flushes it as it
+does GAMEPLAY. The new event has state transition and decision references,
+with no duplicated action, interaction, usage or charge. Simultaneous decision
+GAMEPLAY facts are captured before later decisions or resolution; ordinary
+failure finalization preserves them. Isolated workers may buffer their events
+until returning an artifact, under existing persistence guarantees.
+Counts and neutral outcomes follow `SPEC-GAME-MECHANIC-SIMULTANEOUS` §5 and §8.
+Existing Record versions, historical contents and untagged gameplay semantics
+remain unchanged.
+
+
+## Static teams and scoped results
+
+The additive [SPEC-TEAMS](SPEC-TEAMS.md) contract governs Game-owned fixed teams, `GameStatus.team_outcomes`, and canonical `metadata.match.team_outcomes`. Team results remain separate from scalar Player winners. Consumers must preserve the declared scope through failure, replay and presentation, and must not infer individual wins/losses or a draw from team-only results. Historical Records without this declaration retain their existing behavior.
+
+Presence of `metadata.match.team_outcomes` with `{}` is an explicit declaration
+that no team classification was observed; absence retains historical semantics.
+Recorder and replay preserve this distinction exactly. Consumers must not infer
+the declaration from a Game-owned state field named `teams`. A scalar winner
+alongside an empty map still represents an individual result. External-limit
+truncation in new Records follows SPEC-CONSOLE independently of the mechanic.

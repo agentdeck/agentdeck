@@ -30,6 +30,14 @@ from .execution import (
     load_study_execution,
     select_study,
 )
+from .continuation import (
+    BlockedStudyRun,
+    StudyContinuation,
+    continue_prepared_study,
+    plan_study_continuation,
+    recover_study_execution,
+    validate_study_execution_chain,
+)
 from .evidence import (
     CorpusRecord,
     Evidence,
@@ -73,6 +81,7 @@ from .profile import (
 )
 
 __all__ = [
+    "BlockedStudyRun",
     "ConditionAssignment",
     "ConditionTarget",
     "CorpusRecord",
@@ -102,6 +111,7 @@ __all__ = [
     "StudyCell",
     "StudyAnalysis",
     "StudyCondition",
+    "StudyContinuation",
     "StudyDefinition",
     "StudyDiagnostic",
     "StudyExecutionGroup",
@@ -118,6 +128,10 @@ __all__ = [
     "prepare_study",
     "select_study",
     "execute_prepared_study",
+    "continue_prepared_study",
+    "plan_study_continuation",
+    "recover_study_execution",
+    "validate_study_execution_chain",
     "load_study_execution",
     "analyze_study",
     "build_record_corpus",

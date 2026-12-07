@@ -13,7 +13,7 @@
 - Why does it exist within AgentDeck’s architecture?
 
 ## 2. Scope & Philosophy Alignment
-- Reference relevant principles from `SPEC.md` and `AGENTS.md`.
+- Reference relevant principles from `SPEC.md` and `CONTRIBUTING.md`.
 - Note any guiding philosophies (Simplicity, Separation, Composition, Reproducibility).
 
 ## 3. Responsibilities
@@ -56,6 +56,10 @@
 
 ## 12. Open Questions / Future Work
 - List outstanding questions, TODOs, or experimental ideas.
+- Open decisions affecting behavior within scope prevent approval. Keep proposed
+  amendments in a separate draft or an unapproved revision, preserving the
+  approved revision as a reference. Out-of-scope future ideas may remain as
+  non-normative references.
 
 ## 13. References
 - Link to related specs, README sections, migration guides, etc.

@@ -1,0 +1,24 @@
+include setup.py
+include CONTRIBUTING.md
+include docs/README.md
+include docs/research-arc.md
+include docs/local-first.md
+include docs/releases/0.5.0.md
+include docs/e2e-hardening-migration.md
+include docs/checkpoint-and-continuation.md
+include docs/preparation-and-configuration.md
+include docs/recording-recovery.md
+include docs/typesafe.md
+recursive-include specs *.md
+prune specs/drafts
+global-exclude SPECS_BUNDLE.md
+include examples/mock_demo.py
+include examples/first_game_walkthrough.py
+include examples/prepared_assembly.py
+include examples/replay_minimal.py
+include examples/local_first_demo.py
+include examples/simultaneous_choices.py
+include examples/battle_teams.py
+include examples/checkpoint_match.py
+
+recursive-include src/agentdeck/debug_viewer *.js *.css *.html *.ttf *.txt

@@ -8,6 +8,7 @@ from typing import Optional, Set
 from ..core.base.controller import Controller
 from ..core.base.game import Game
 from ..core.types import ParseResult
+from ._target import parse_with_target, target_instructions, targeted_actions_for
 
 # Regex patterns for action extraction and response-contract compliance.
 # Anchor ACTION to line start to avoid matching narration blocks like "Last Action:".
@@ -54,6 +55,29 @@ class ActionOnlyController(Controller):
         Parse failures are surfaced through ``ActionParseError``.
         """
         self._allowed_actions: Optional[Set[str]] = None  # Set during bind_game()
+        self._targeted_actions: set[str] = set()
+
+    def resolve_response_contract(self, phase, *, choices=()):
+        from ..core.interaction import ResponseContract
+
+        if phase == "handshake":
+            return super().resolve_response_contract(phase, choices=choices)
+        if self._targeted_actions:
+            # TARGET is a separate declared field, outside the finite-action protocol.
+            return None
+        if any(
+            getattr(getattr(self, name), "__func__", None)
+            is not getattr(ActionOnlyController, name)
+            for name in (
+                "parse",
+                "get_format_instructions",
+                "_extract_action",
+                "_validate_action",
+                "_satisfies_response_contract",
+            )
+        ):
+            return None
+        return ResponseContract(phase, tuple(choices), response_treatment="native_action_only_v1")
 
     def bind_game(self, game: Game) -> None:
         """
@@ -65,7 +89,10 @@ class ActionOnlyController(Controller):
         Note: Idempotent - safe to call multiple times with same game (GB2).
         """
         # GB3: Extract game.allowed_actions for validation
-        self._allowed_actions = {action.upper() for action in game.allowed_actions}
+        allowed = {action.upper() for action in game.allowed_actions}
+        targeted = targeted_actions_for(game, allowed)
+        self._allowed_actions = allowed
+        self._targeted_actions = targeted
 
     def get_format_instructions(self) -> str:
         """
@@ -78,8 +105,12 @@ class ActionOnlyController(Controller):
             - Before binding (GB4): Generic instructions
             - After binding (GB5): Game-specific instructions with allowed actions
         """
-        if self._allowed_actions:
+        if self._allowed_actions is not None:
             # GB5: Return game-specific instructions when bound
+            if self._targeted_actions:
+                return target_instructions(
+                    self._allowed_actions, self._targeted_actions, reasoning=False
+                )
             actions = ", ".join(sorted(self._allowed_actions))
             return (
                 f"Allowed actions: {actions}\n\n"
@@ -113,13 +144,18 @@ class ActionOnlyController(Controller):
             - AP3: On failure, set success=False, action=None, error with reason
             - VF1: Use casefold semantics, include allowed set in metadata
         """
+        if self._targeted_actions:
+            return parse_with_target(response, self._targeted_actions, self._parse_action)
+        return self._parse_action(response)
+
+    def _parse_action(self, response: str) -> ParseResult:
         # AP1: Trim and preserve raw response
         cleaned = response.strip()
 
         primary_action = self._extract_action(cleaned)
 
         # Validate against allowed actions if bound
-        if self._allowed_actions:
+        if self._allowed_actions is not None:
             # GB6: Validation requires binding (already bound, so proceed)
             valid, validated_action = self._validate_action(primary_action)
             if valid and validated_action:
@@ -133,7 +169,7 @@ class ActionOnlyController(Controller):
                     error=None,
                     metadata={
                         "validated": True,
-                        "allowed_actions": list(self._allowed_actions),
+                        "allowed_actions": sorted(self._allowed_actions),
                         "resolution_method": "explicit_action_field",
                         "declared_action": validated_action,
                         "contract_satisfied": contract_satisfied,
@@ -153,7 +189,7 @@ class ActionOnlyController(Controller):
                     reasoning=None,
                     error=error_msg,
                     metadata={
-                        "allowed_actions": list(self._allowed_actions),
+                        "allowed_actions": sorted(self._allowed_actions),
                         "resolution_method": "unresolved",
                         "declared_action": primary_action,
                         "contract_satisfied": False,

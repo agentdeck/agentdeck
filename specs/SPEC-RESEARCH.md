@@ -7,6 +7,10 @@
 > Review State: approved
 > Audience: Study authors, AgentDeck contributors, research-tooling implementers, reviewers
 
+The built-in total-cost Measure follows [Recording integrity](SPEC-RECORDING-INTEGRITY.md):
+it requires complete cost coverage. A historical numeric subtotal alone is insufficient;
+recomputed Evidence is a new derivation and does not rewrite prior artifacts.
+
 ## 1. Purpose
 
 Define the constitutional boundary that lets an AgentDeck user move from a
@@ -314,4 +318,5 @@ Acceptance requires both:
 - [`SPEC-RECORDER`](SPEC-RECORDER.md)
 - [`SPEC-REPLAY`](SPEC-REPLAY.md)
 - [`CONTRIBUTING.md`](../CONTRIBUTING.md)
+- [Research architecture](../docs/research-arc.md)
 - [The Agentic Edge](../research/2026-04-27-agentic-edge-strategy-stack/README.md)

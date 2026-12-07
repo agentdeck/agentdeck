@@ -8,7 +8,10 @@ import json
 import os
 from typing import Any, Dict, List, Optional, Tuple
 
-from ..utils.pricing import calculate_cost
+from ..utils.pricing import _estimate_cost, load_pricing_data
+from ..utils.usage import provider_accounting
+from ..utils.provider_pricing import estimate_provider_cost
+from ..core.usage import token_counts
 from .llm_player import LLMPlayer
 
 
@@ -45,7 +48,23 @@ class GeminiPlayer(LLMPlayer):
                 "that includes project_id."
             )
         self._generation_overrides = generation_config or {}
-        super().__init__(name=name, **kwargs)
+        # LLMPlayer.clone() reconstructs the player from its provider config (CL1).
+        super().__init__(
+            name=name,
+            project_id=self._project_id,
+            location=self._location,
+            generation_config=self._generation_overrides,
+            **kwargs,
+        )
+
+    def _clone_provider_configuration(self):
+        import copy
+
+        return {
+            "project_id": self._project_id,
+            "location": self._location,
+            "generation_config": copy.deepcopy(self._generation_overrides),
+        }
 
     def _get_api_key_from_env(self) -> str:
         """Override base requirement for API keys (Vertex AI uses ADC)."""
@@ -98,21 +117,21 @@ class GeminiPlayer(LLMPlayer):
 
         try:
             decoded = base64.b64decode(normalized, validate=True)
-        except (binascii.Error, ValueError) as exc:
+        except (binascii.Error, ValueError):
             raise ValueError(
                 "GOOGLE_APPLICATION_CREDENTIALS_B64 must be valid base64-encoded JSON."
-            ) from exc
+            ) from None
 
         try:
             payload = json.loads(decoded.decode("utf-8"))
-        except UnicodeDecodeError as exc:
+        except UnicodeDecodeError:
             raise ValueError(
                 "GOOGLE_APPLICATION_CREDENTIALS_B64 must decode to UTF-8 JSON."
-            ) from exc
-        except json.JSONDecodeError as exc:
+            ) from None
+        except json.JSONDecodeError:
             raise ValueError(
                 "GOOGLE_APPLICATION_CREDENTIALS_B64 must decode to a JSON object."
-            ) from exc
+            ) from None
 
         if not isinstance(payload, dict):
             raise ValueError("GOOGLE_APPLICATION_CREDENTIALS_B64 must decode to a JSON object.")
@@ -123,16 +142,13 @@ class GeminiPlayer(LLMPlayer):
         """Call Gemini through the Google Gen AI SDK using Vertex credentials."""
         from google.genai import types
 
-        contents = []
-        system_parts: List[str] = []
+        load_pricing_data()
+        contents: List[types.Content] = []
+        instructions = self.instructions if self.instructions is not None else ""
         for msg in messages:
             role = str(msg.get("role", "user")).strip().lower()
             content = str(msg.get("content", "")).strip()
             if not content:
-                continue
-
-            if role == "system":
-                system_parts.append(content)
                 continue
 
             if role == "assistant":
@@ -144,13 +160,13 @@ class GeminiPlayer(LLMPlayer):
         generation_config_dict = {
             "temperature": self.temperature,
         }
-        if self.max_tokens:
+        if self.max_tokens is not None:
             generation_config_dict["max_output_tokens"] = self.max_tokens
 
         # Allow users to override Vertex generation settings via kwargs
         generation_config_dict.update(self._generation_overrides or {})
-        if system_parts:
-            generation_config_dict["system_instruction"] = "\n\n".join(system_parts)
+        if instructions:
+            generation_config_dict["system_instruction"] = instructions
         generation_config = types.GenerateContentConfig.model_validate(generation_config_dict)
 
         sdk_arguments = {
@@ -179,29 +195,44 @@ class GeminiPlayer(LLMPlayer):
 
         usage = getattr(response, "usage_metadata", None)
         if usage:
-            provider_prompt_tokens = getattr(usage, "prompt_token_count", 0) or 0
-            tool_prompt_tokens = getattr(usage, "tool_use_prompt_token_count", 0) or 0
-            candidate_tokens = getattr(usage, "candidates_token_count", 0) or 0
+            provider_prompt_tokens = getattr(usage, "prompt_token_count", None)
+            tool_prompt_tokens = getattr(usage, "tool_use_prompt_token_count", None)
+            candidate_tokens = getattr(usage, "candidates_token_count", None)
             thoughts_tokens = getattr(usage, "thoughts_token_count", None)
-            prompt_tokens = provider_prompt_tokens + tool_prompt_tokens
-            completion_tokens = candidate_tokens + (thoughts_tokens or 0)
+            prompt_tokens = (
+                (provider_prompt_tokens or 0) + (tool_prompt_tokens or 0)
+                if provider_prompt_tokens is not None or tool_prompt_tokens is not None
+                else None
+            )
+            completion_tokens = (
+                (candidate_tokens or 0) + (thoughts_tokens or 0)
+                if candidate_tokens is not None or thoughts_tokens is not None
+                else None
+            )
             provider_total_tokens = getattr(usage, "total_token_count", None)
             total_tokens = (
                 provider_total_tokens
                 if provider_total_tokens is not None
-                else prompt_tokens + completion_tokens
+                else (
+                    prompt_tokens + completion_tokens
+                    if prompt_tokens is not None and completion_tokens is not None
+                    else None
+                )
             )
             estimated = False
         else:
             # Fallback estimate: 1 token ≈ 4 characters
-            serialized_prompt = "\n\n".join(system_parts + [str(content) for content in contents])
+            instruction_parts = [instructions] if instructions else []
+            serialized_prompt = "\n\n".join(
+                instruction_parts + [str(content) for content in contents]
+            )
             prompt_tokens = len(serialized_prompt) // 4
             completion_tokens = len(response_text) // 4
             total_tokens = prompt_tokens + completion_tokens
             thoughts_tokens = None
             estimated = True
 
-        cost = calculate_cost(
+        cost, cost_basis = _estimate_cost(
             provider=self.PROVIDER,
             model=self.model,
             prompt_tokens=prompt_tokens,
@@ -213,9 +244,32 @@ class GeminiPlayer(LLMPlayer):
         if finish_reason is not None:
             finish_reason = getattr(finish_reason, "name", None) or str(finish_reason)
 
-        metadata = {
+        content_blocks = []
+        for candidate in candidates:
+            for part in getattr(getattr(candidate, "content", None), "parts", None) or []:
+                text = getattr(part, "text", None)
+                if isinstance(text, str):
+                    if getattr(part, "thought", False):
+                        content_blocks.append({"type": "thinking", "thinking": text})
+                    else:
+                        content_blocks.append({"type": "text", "text": text})
+                else:
+                    for field in (
+                        "function_call",
+                        "function_response",
+                        "inline_data",
+                        "file_data",
+                        "executable_code",
+                        "code_execution_result",
+                    ):
+                        if getattr(part, field, None) is not None:
+                            content_blocks.append({"type": field})
+                            break
+
+        metadata: Dict[str, Any] = {
             "tokens_used": total_tokens,
             "cost": cost,
+            "cost_basis": cost_basis,
             "model_used": self.model,
             "provider_model": getattr(response, "model_version", None),
             "provider_response_id": getattr(response, "response_id", None),
@@ -223,6 +277,7 @@ class GeminiPlayer(LLMPlayer):
             "response_complete": None if finish_reason is None else finish_reason == "STOP",
             "prompt_tokens": prompt_tokens,
             "completion_tokens": completion_tokens,
+            "provider_content_blocks": content_blocks,
             "estimated": estimated,
             "project_id": self._project_id,
             "location": self._location,
@@ -237,4 +292,32 @@ class GeminiPlayer(LLMPlayer):
                 "source": "google.generate_content.usage_metadata.thoughts_token_count",
             }
 
+        if usage is not None:
+            metadata.update(
+                provider_accounting(
+                    self.PROVIDER,
+                    self.model,
+                    usage,
+                    provider_model=metadata.get("provider_model"),
+                    location=self._location,
+                    tools=bool(self._generation_overrides.get("tools")),
+                )
+            )
+        metadata["token_counts"] = token_counts(
+            metadata.get("prompt_tokens"),
+            metadata.get("completion_tokens"),
+            metadata.get("tokens_used"),
+            basis="estimated" if metadata.get("estimated") else "reported",
+        )
+        metadata["cost_estimate"] = estimate_provider_cost(
+            self.PROVIDER,
+            self.model,
+            usage,
+            request=generation_config_dict,
+            endpoint="vertex",
+            region="global" if self._location == "global" else "non-global",
+            service_tier=getattr(usage, "traffic_type", None)
+            or getattr(usage, "service_tier", None),
+            text_only=not generation_config_dict.get("response_modalities"),
+        )
         return response_text, metadata

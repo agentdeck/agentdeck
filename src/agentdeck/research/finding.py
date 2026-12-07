@@ -10,7 +10,7 @@ from typing import Any, Mapping, Sequence
 import yaml
 
 from ._canonical import sha256_json, write_json_once, write_text_once
-from .evidence import Evidence
+from .evidence import Evidence, _validate_evidence
 
 
 @dataclass(frozen=True)
@@ -85,7 +85,7 @@ def load_finding(path: str | Path, finding_id: str) -> FindingDeclaration:
         raise ValueError(f"Finding manifest could not be read: {exc}") from exc
     if not isinstance(payload, Mapping) or set(payload) != {"schema_version", "findings"}:
         raise ValueError("Finding manifest must contain only schema_version and findings")
-    if payload.get("schema_version") != 1:
+    if type(payload.get("schema_version")) is not int or payload["schema_version"] != 1:
         raise ValueError("Finding manifest schema_version must equal 1")
     items = payload.get("findings")
     if not isinstance(items, list) or not items:
@@ -106,15 +106,38 @@ def prepare_finding(
 ) -> Finding:
     """Resolve every granular citation and seal one immutable authored Finding."""
 
+    # Python declarations obey the same authored contract as YAML declarations.
+    _parse_finding(
+        {
+            **declaration.as_dict(),
+            "citations": [
+                {
+                    "relation": item.relation,
+                    "evidence": item.evidence_sha256,
+                    "result": item.result_sha256,
+                }
+                for item in declaration.citations
+            ],
+        },
+        0,
+    )
+    for artifact in evidence:
+        _validate_evidence(artifact)
     by_hash = {item.evidence_sha256: item for item in evidence}
     if len(by_hash) != len(evidence):
         raise ValueError("Finding Evidence inputs contain duplicate identities")
     for index, citation in enumerate(declaration.citations):
-        artifact = by_hash.get(citation.evidence_sha256)
-        if artifact is None:
+        cited_artifact = by_hash.get(citation.evidence_sha256)
+        if cited_artifact is None:
             raise ValueError(f"Finding citation {index} references unknown Evidence")
+        if citation.relation == "supports" and any(
+            phase["kind"] == "preflight" for phase in cited_artifact.phases
+        ):
+            raise ValueError(
+                f"Finding citation {index}: preflight Evidence cannot support Findings (ST11)"
+            )
         try:
-            artifact.result(citation.result_sha256)
+            cited_artifact.result(citation.result_sha256)
         except KeyError as exc:
             raise ValueError(f"Finding citation {index} references unknown EvidenceResult") from exc
     identity = {"schema_version": 1, "finding": declaration.as_dict()}
@@ -128,6 +151,8 @@ def prepare_finding(
 def render_finding_markdown(finding: Finding, evidence: Sequence[Evidence]) -> str:
     """Render a deterministic human-readable projection of one Finding."""
 
+    if prepare_finding(finding.declaration, evidence).finding_sha256 != finding.finding_sha256:
+        raise ValueError("Finding identity does not match its declaration")
     by_hash = {item.evidence_sha256: item for item in evidence}
     lines = [
         f"# Finding: {finding.declaration.id}",

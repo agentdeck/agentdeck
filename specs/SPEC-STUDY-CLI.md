@@ -1,8 +1,8 @@
-# SPEC-STUDY-CLI v0.3.0
+# SPEC-STUDY-CLI v0.3.1
 
 > Status: Final
-> Version: 0.3.0
-> Last Updated: 2026-08-28
+> Version: 0.3.1
+> Last Updated: 2026-10-19
 > Implementation: ✅ Implemented — inspect, validate, run, analyze, and report
 > Review State: approved
 > Audience: AgentDeck CLI users, Study authors, automation authors
@@ -27,6 +27,11 @@ Reproduction, replication, extension, publication, and automatic Finding
 authorship remain deferred.
 
 ## 2. Scope & Philosophy Alignment
+
+- Local host paid-run consent follows `SPEC-LOCAL-SAFETY` LS4. Inspection
+  exposes concurrency, max-turn and declared per-Player retry/token limits;
+  absent estimates remain unknown. A plan hash is a binding, not proof of
+  human consent. Sequential interrupted executions return incomplete receipts.
 
 - Implements the caller-facing boundary of `SPEC-STUDY`.
 - Makes provider scope and exact plan identity visible before execution.

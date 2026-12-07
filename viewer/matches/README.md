@@ -1,47 +1,13 @@
-# Local Matches
+# The Agentic Edge replay selection
 
-This directory carries the curated research showcase set used by the replay
-viewer across bundled combat games.
+This directory contains the five curated historical replays from The Agentic
+Edge. Their Record and sidecar bytes are preserved. The canonical dataset and
+reproduction instructions are linked from the [Study package](../../research/2026-04-27-agentic-edge-strategy-stack/README.md).
 
-The bundled `*.meta.json` files were manually curated from the replay data for
-the release viewer. `MatchCurator` can generate valid sidecars automatically,
-but its default deterministic generator is intentionally factual and flat: a
-useful starting point, not the final editorial voice used in the bundled
-showcase set.
+The manifest selects three FixedDamage and two VariableDamage Matches. Editorial
+sidecars remain interpretations, separate from execution facts. They are not new
+executions under the current engine.
 
-Bundled matches:
-
-- `fixed-damage-01-flashlite-ao-collapse-vs-flash-ao.json`
-- `fixed-damage-02-flashlite-rc-repair-vs-flash-ao.json`
-- `fixed-damage-03-flashlite-final-stack-vs-flash-ao.json`
-- `fixed-damage-04-gpt4omini-rc-backfires-vs-gpt5mini.json`
-- `fixed-damage-05-haiku-seat-pathology-vs-flash.json`
-- `fixed-damage-06-flash-vs-gpt5mini-premium-baseline.json`
-- `variable-damage-01-flashlite-rc-risk-vs-gpt5mini.json`
-- `variable-damage-02-gpt5mini-vs-flash.json`
-
-To replace or extend the local library, drop replay files (`*.json`) here and
-optional metadata sidecars (`*.meta.json`) here and refresh `manifest.json`.
-
-You can generate the manifest automatically with:
-
-```bash
-node scripts/update_match_manifest.js
-```
-
-Sidecars are portable replay companions. They may contain:
-
-- `subtitle`
-- `synopsis`
-- `highlights`
-- optional `transcript`
-
-Each highlight may also include an optional `kind`:
-
-- `mistake`
-- `smart_move`
-- `surprise`
-- `turning_point`
-
-Only `subtitle`, `synopsis`, and `highlights` are promoted into
-`manifest.json` for runtime viewer use.
+Other campaign showcases are retired from the current tree and remain in Git
+history. Export new Records to a separate output directory with the current
+Debug CLI; do not overwrite these historical examples.

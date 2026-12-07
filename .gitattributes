@@ -1,0 +1,3 @@
+# These downloaded license notices are checked against upstream SHA-256 hashes.
+# Preserve their exact bytes even when a checkout enables core.autocrlf.
+/packaging/upstream-licenses/** -text

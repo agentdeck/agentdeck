@@ -153,7 +153,7 @@ def load_game_research_profile(path: str | Path) -> GameResearchProfile:
     allowed = {"schema_version", "profile", "opportunities", "operationalizations", "boundaries"}
     if set(payload) - allowed or not {"schema_version", "profile", "opportunities"} <= set(payload):
         raise ValueError("Game Research Profile contains unsupported or missing fields")
-    if payload.get("schema_version") != 1:
+    if type(payload.get("schema_version")) is not int or payload["schema_version"] != 1:
         raise ValueError("Game Research Profile schema_version must equal 1")
     metadata = payload.get("profile")
     if not isinstance(metadata, Mapping) or set(metadata) != {"id", "version", "game", "summary"}:

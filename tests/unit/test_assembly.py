@@ -1,14 +1,72 @@
 import json
+import hashlib
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
 from agentdeck import (
+    AssemblyExecution,
+    AssemblyRunExecution,
     AssemblyExecutionError,
     PreparedAssembly,
     execute_prepared_assembly,
+    inspect_provider_call_custody,
     prepare_assembly,
 )
+from agentdeck.players.llm_player import LLMPlayer
+
+
+class HandshakeCostPlayer(LLMPlayer):
+    """Offline provider double using real custody, usage and Record paths."""
+
+    PROVIDER = "fixture"
+    default_model = "fixture"
+    api_key_env_var = "UNUSED_FIXTURE_API_KEY"
+
+    def _initialize_client(self):
+        self.client = None
+        self.failure_mode = None
+
+    def _make_api_call(self, messages):
+        if self.failure_mode == "before_dispatch":
+            raise RuntimeError("invalid local request")
+        self._capture_sdk_request("fixture.responses.create", {"messages": messages})
+        if self.failure_mode == "unavailable":
+            raise RuntimeError("response unavailable after dispatch")
+        return ("NOT READY" if self.failure_mode == "rejected" else "OK"), {
+            "tokens_used": 12,
+            "prompt_tokens": 10,
+            "completion_tokens": 2,
+            "cost": 0.001,
+            "model": self.model,
+        }
+
+
+def test_receipt_version_does_not_upgrade_legacy_missing_session_identity():
+    legacy = AssemblyExecution(
+        plan_sha256="a" * 64,
+        runs=(AssemblyRunExecution("local", 1, (), False),),
+        complete=False,
+        cost_usd=0.0,
+        calls=0,
+        tokens=0,
+        by_player={},
+    )
+    original = legacy.as_dict()
+    assert "schema_version" not in original
+    assert "session_id" not in original["runs"][0]
+    with pytest.raises(ValueError, match="requires session_id"):
+        replace(legacy, schema_version=1)
+    assert legacy.as_dict() == original  # A missing link is not silently repaired.
+    current = replace(
+        legacy, runs=(replace(legacy.runs[0], session_id="session_fixture"),), schema_version=1
+    )
+    assert current.as_dict()["schema_type"] == "assembly_execution"
+    assert current.as_dict()["schema_version"] == 1
+    with pytest.raises(ValueError, match="Unsupported"):
+        replace(current, schema_version=2)
+
 
 ASSEMBLY_SOURCE = """
 from agentdeck import (
@@ -326,6 +384,84 @@ def test_execution_preserves_partial_receipt_before_raising(tmp_path, monkeypatc
     assert persisted["complete"] is False
     assert persisted["runs"][0]["complete"] is True
     assert persisted["runs"][1]["complete"] is False
+
+
+@pytest.mark.parametrize("failure_mode", ["unavailable", "before_dispatch", "rejected"])
+def test_failure_records_preserve_known_cost_without_satisfying_completion(
+    tmp_path, monkeypatch, failure_mode
+):
+    source = ASSEMBLY_SOURCE.replace(
+        "max_turns=20,", 'max_turns=20,\n        provider_call_custody="durable",'
+    ).replace("matches=1,", "matches=2,", 1)
+    entrypoint = write_assembly(tmp_path, source)
+    prepared = prepare_assembly(entrypoint)
+
+    def create(factory):
+        player = HandshakeCostPlayer(
+            name=factory.kwargs["name"],
+            controller=factory.kwargs["controller"],
+            api_key="offline-fixture",
+            max_retries=0,
+        )
+        if player.name == "Reasoning":
+            player.failure_mode = failure_mode
+        return player
+
+    monkeypatch.setattr("agentdeck.core.assembly.PlayerFactory.create", create)
+    output_root = tmp_path / "runs"
+    with pytest.raises(AssemblyExecutionError) as raised:
+        execute_prepared_assembly(entrypoint, prepared, output_root=output_root)
+
+    execution = raised.value.execution
+    assert not execution.complete
+    assert len(execution.runs) == 1  # The next AssemblyRun must not start.
+    run = execution.runs[0]
+    assert not run.complete
+    assert run.expected_matches == 2
+    assert len(run.records) == (1 if failure_mode == "before_dispatch" else 2)
+    outcome = (
+        "execution_error"
+        if failure_mode == "before_dispatch"
+        else ("aborted" if failure_mode == "rejected" else "unavailable")
+    )
+    assert ("invalid local request" if failure_mode == "before_dispatch" else outcome) in run.error
+    known_cost = (
+        0.004
+        if failure_mode == "rejected"
+        else (0.001 if failure_mode == "before_dispatch" else 0.002)
+    )
+    assert execution.known_cost_usd == pytest.approx(known_cost)
+    if failure_mode == "unavailable":
+        assert execution.cost_usd is None
+        assert execution.as_dict()["usage"]["known_cost_usd"] == pytest.approx(known_cost)
+    else:
+        assert execution.cost_usd == pytest.approx(known_cost)
+    assert execution.by_player["Action"] == pytest.approx(
+        0.001 if failure_mode == "before_dispatch" else 0.002
+    )
+    assert execution.calls == (
+        4 if failure_mode == "rejected" else (1 if failure_mode == "before_dispatch" else 2)
+    )
+    assert execution.tokens == execution.calls * 12
+    for record in run.records:
+        content = record.path.read_bytes()
+        assert record.record_sha256 == hashlib.sha256(content).hexdigest()
+        assert json.loads(content)["metadata"]["match"]["outcome"] == outcome
+    assert json.loads((output_root / "assembly-execution.json").read_text()) == execution.as_dict()
+
+    # A new-process view must recover the same subtotal without double counting.
+    recovered = inspect_provider_call_custody(output_root)
+    assert recovered["usage"] == execution.as_dict()["usage"]
+    assert recovered["known_unincorporated_usage"]["calls"] == 0
+
+
+def test_turn_limit_draw_is_still_a_completed_execution(tmp_path):
+    entrypoint = write_assembly(tmp_path, ASSEMBLY_SOURCE.replace("max_turns=20", "max_turns=1"))
+    execution = execute_prepared_assembly(
+        entrypoint, prepare_assembly(entrypoint), output_root=tmp_path / "runs"
+    )
+    assert execution.complete
+    assert len(execution.records) == 2
 
 
 def test_execution_rejects_output_root_with_existing_receipt_before_player_creation(

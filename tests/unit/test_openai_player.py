@@ -65,12 +65,11 @@ def _build_player(monkeypatch, response, **kwargs):
     )
 
 
-def test_openai_player_uses_responses_api_and_system_to_instructions(monkeypatch):
+def test_openai_player_uses_responses_api_with_separate_instructions(monkeypatch):
     response = _DummyResponse(output_text="ATTACK")
-    player = _build_player(monkeypatch, response, top_p=0.9)
+    player = _build_player(monkeypatch, response, top_p=0.9, instructions="Rule A")
 
     messages = [
-        {"role": "system", "content": "Rule A"},
         {"role": "user", "content": "Turn: 1"},
     ]
     text, metadata = player._make_api_call(messages)
@@ -87,12 +86,10 @@ def test_openai_player_uses_responses_api_and_system_to_instructions(monkeypatch
     assert metadata["completion_tokens"] == 20
 
 
-def test_openai_player_joins_multiple_system_messages(monkeypatch):
+def test_openai_player_keeps_instructions_separate_from_conversation(monkeypatch):
     response = _DummyResponse(output_text="ATTACK")
-    player = _build_player(monkeypatch, response)
+    player = _build_player(monkeypatch, response, instructions="Rule 1\n\nRule 2")
     messages = [
-        {"role": "system", "content": "System 1"},
-        {"role": "system", "content": "System 2"},
         {"role": "assistant", "content": "Prev"},
         {"role": "user", "content": "Now"},
     ]
@@ -100,14 +97,14 @@ def test_openai_player_joins_multiple_system_messages(monkeypatch):
     player._make_api_call(messages)
     kwargs = player.client.responses.last_kwargs
 
-    assert kwargs["instructions"] == "System 1\n\nSystem 2"
+    assert kwargs["instructions"] == "Rule 1\n\nRule 2"
     assert kwargs["input"] == [
         {"role": "assistant", "content": "Prev"},
         {"role": "user", "content": "Now"},
     ]
 
 
-def test_openai_player_prompt_is_system_instruction_not_sdk_config(monkeypatch):
+def test_openai_player_legacy_prompt_alias_maps_to_instructions(monkeypatch):
     response = _DummyResponse(output_text="ATTACK", model="gpt-5")
     player = _build_player(
         monkeypatch,
@@ -247,12 +244,13 @@ def test_openai_player_extracts_text_from_output_fallback(monkeypatch):
     assert text == "POTION"
 
 
-def test_openai_player_raises_when_no_text_output(monkeypatch):
+def test_openai_player_preserves_empty_received_text(monkeypatch):
     response = _DummyResponse(output_text=None, output=[])
     player = _build_player(monkeypatch, response)
 
-    with pytest.raises(RuntimeError, match="returned no text output"):
-        player._make_api_call([{"role": "user", "content": "Turn"}])
+    text, metadata = player._make_api_call([{"role": "user", "content": "Turn"}])
+    assert text == ""
+    assert metadata["provider_content_blocks"] == []
 
 
 def test_openai_player_reports_bounded_incomplete_response_diagnostic(monkeypatch):
@@ -264,13 +262,9 @@ def test_openai_player_reports_bounded_incomplete_response_diagnostic(monkeypatc
     response.usage.output_tokens_details = types.SimpleNamespace(reasoning_tokens=384)
     player = _build_player(monkeypatch, response)
 
-    with pytest.raises(RuntimeError) as captured:
-        player._make_api_call([{"role": "user", "content": "Turn"}])
-
-    diagnostic = str(captured.value)
-    assert "status=incomplete" in diagnostic
-    assert "incomplete_reason=max_output_tokens" in diagnostic
-    assert "output_tokens=384" in diagnostic
-    assert "reasoning_tokens=384" in diagnostic
-    assert "max_output_tokens=384" in diagnostic
-    assert "Raw response" not in diagnostic
+    text, metadata = player._make_api_call([{"role": "user", "content": "Turn"}])
+    assert text == ""
+    assert metadata["response_complete"] is False
+    assert metadata["stop_reason"] == "max_output_tokens"
+    assert metadata["completion_tokens"] == 384
+    assert metadata["reasoning_usage"]["tokens"] == 384

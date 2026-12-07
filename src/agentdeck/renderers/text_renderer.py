@@ -113,7 +113,7 @@ class TextRenderer(Renderer):
         lines.append("=" * 25)
 
         # MO1: Include format hint for downstream tooling
-        metadata = {
+        metadata: Dict[str, Any] = {
             "format": "text",  # SPEC-RENDERER MO1: format hint
             "player": player,
             "sections": sections,
@@ -161,7 +161,7 @@ class TextRenderer(Renderer):
         lines: List[str] = []
 
         # Check if this is a 2D grid (list of lists)
-        if lst and isinstance(lst[0], list):
+        if lst and all(isinstance(row, list) for row in lst):
             # 2D grid: render as rows
             for row in lst:
                 lines.append(f"{indent}" + " ".join(str(cell) for cell in row))

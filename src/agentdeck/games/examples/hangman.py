@@ -19,10 +19,12 @@ from typing import Any, Dict, List
 
 from agentdeck.core.mechanics.turn_based import TurnBasedGame
 from agentdeck.core.types import (
+    ActionParseError,
     ActionResult,
     GameStatus,
     ParseFailurePolicy,
     RandomGenerator,
+    TurnContext,
 )
 
 # Default word list for testing - mix of AI/ML terms
@@ -125,6 +127,7 @@ Rules:
 - On your turn, guess ONE letter (A-Z)
 - Correct guesses reveal all instances of that letter in the word
 - Wrong guesses count against the team (max {self.max_wrong_guesses})
+- A response that cannot be parsed skips the turn without changing the word or wrong-guess count
 - You can see which letters have already been guessed
 - Win: Complete the word before {self.max_wrong_guesses} wrong guesses
 - Lose: Reach {self.max_wrong_guesses} wrong guesses
@@ -161,13 +164,10 @@ Strategy Tips:
         )
 
     def on_action_parse_failure(
-        self, player: str, error: str, state: Dict[str, Any]
+        self, player_name: str, error: ActionParseError, turn_context: TurnContext
     ) -> ParseFailurePolicy:
         """
-        Handle parse failures - skip turn and penalize.
-
-        SKIP_TURN allows game to continue but the update() method
-        will increment wrong_guesses for the invalid action.
+        Skip an unparsed decision without applying a Game action.
         """
         return ParseFailurePolicy.SKIP_TURN
 

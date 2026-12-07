@@ -1,5 +1,6 @@
 """Integration tests for live/replay event stream parity."""
 
+import copy
 import tempfile
 from pathlib import Path
 from typing import List
@@ -104,7 +105,7 @@ def _surface_frames_without_timestamps(document: dict) -> list[dict]:
     return frames
 
 
-def test_live_vs_replay_event_parity(temp_recording_dir):
+def test_live_vs_replay_event_parity(temp_recording_dir, request):
     """
     Verify live and replay emit matching event streams (SPEC-REPLAY R1/EP1-EP3).
 
@@ -128,7 +129,11 @@ def test_live_vs_replay_event_parity(temp_recording_dir):
     recorder = Recorder(output_dir=str(temp_recording_dir))
 
     # Pass spectators to AgentDeck constructor
-    deck = AgentDeck(spectators=[live_capture, recorder, live_surface_projector], session=config)
+    deck = AgentDeck(
+        recorder=recorder, spectators=[live_capture, live_surface_projector], session=config
+    )
+
+    request.addfinalizer(lambda: deck.__exit__(None, None, None))
 
     game = FixedDamageGame()
     player1 = MockPlayer("Player-1")
@@ -144,11 +149,14 @@ def test_live_vs_replay_event_parity(temp_recording_dir):
     # Verify match completed
     assert results.matches[0].winner is not None, "Match should have a winner"
 
+    # Session spectators also observe replay (SPEC-AGENTDECK S1/S3).
+    # Freeze the live comparison before dispatching the replay into that scope.
+    live_events = list(live_capture.events)
+    live_surface_document = copy.deepcopy(live_surface_sink.document)
+
     # =============== REPLAY EXECUTION ===============
     # Find recorded match file (should be directly in temp_recording_dir)
-    match_files = list(temp_recording_dir.glob("*.json"))
-    # Filter to only match files (exclude batch files)
-    match_files = [f for f in match_files if not f.name.startswith("batch_")]
+    match_files = list(Path(deck.session.record_directory).glob("match_*.json"))
     assert (
         len(match_files) == 1
     ), f"Should have exactly 1 match recording, found {len(match_files)}: {[f.name for f in match_files]}"
@@ -178,7 +186,8 @@ def test_live_vs_replay_event_parity(temp_recording_dir):
     # =============== PARITY VERIFICATION (R1/EP1-EP3) ===============
     in_memory_replay_event_types = [_event_type(e) for e in in_memory_replay_capture.events]
     path_replay_event_types = [_event_type(e) for e in path_replay_capture.events]
-    live_event_types = [_event_type(e) for e in live_capture.events]
+    live_event_types = [_event_type(e) for e in live_events]
+    assert len(live_capture.events) == len(live_events) + len(path_replay_capture.events)
 
     # EP1: Event type parity
 
@@ -207,7 +216,7 @@ def test_live_vs_replay_event_parity(temp_recording_dir):
         assert live_counts == replay_counts, f"event counts must match for {label}"
 
     # EP2/EP3: Verify handshake events match in order and data
-    live_handshake_starts = _events_of_type(live_capture.events, EventType.PLAYER_HANDSHAKE_START)
+    live_handshake_starts = _events_of_type(live_events, EventType.PLAYER_HANDSHAKE_START)
     replay_handshake_starts = _events_of_type(
         path_replay_capture.events, EventType.PLAYER_HANDSHAKE_START
     )
@@ -226,9 +235,7 @@ def test_live_vs_replay_event_parity(temp_recording_dir):
             "prompt_text"
         ), f"Handshake START {i}: prompt_text mismatch (EP3)"
 
-    live_handshake_completes = _events_of_type(
-        live_capture.events, EventType.PLAYER_HANDSHAKE_COMPLETE
-    )
+    live_handshake_completes = _events_of_type(live_events, EventType.PLAYER_HANDSHAKE_COMPLETE)
     replay_handshake_completes = _events_of_type(
         path_replay_capture.events, EventType.PLAYER_HANDSHAKE_COMPLETE
     )
@@ -240,7 +247,7 @@ def test_live_vs_replay_event_parity(temp_recording_dir):
         ), f"Handshake COMPLETE {i}: player mismatch (EP3)"
 
     # EP2/EP3: Verify gameplay events match in order and data
-    live_gameplay = _events_of_type(live_capture.events, EventType.GAMEPLAY)
+    live_gameplay = _events_of_type(live_events, EventType.GAMEPLAY)
     in_memory_gameplay = _events_of_type(in_memory_replay_capture.events, EventType.GAMEPLAY)
     path_gameplay = _events_of_type(path_replay_capture.events, EventType.GAMEPLAY)
 
@@ -248,19 +255,19 @@ def test_live_vs_replay_event_parity(temp_recording_dir):
     for event in live_gameplay + in_memory_gameplay + path_gameplay:
         _assert_canonical_gameplay(event)
 
-    assert _gameplay_payloads(live_capture.events) == _gameplay_payloads(
+    assert _gameplay_payloads(live_events) == _gameplay_payloads(
         in_memory_replay_capture.events
     ), "live and in-memory replay gameplay payloads must match exactly"
-    assert _gameplay_payloads(live_capture.events) == _gameplay_payloads(
+    assert _gameplay_payloads(live_events) == _gameplay_payloads(
         path_replay_capture.events
     ), "live and path replay gameplay payloads must match exactly"
-    assert live_surface_sink.document is not None
+    assert live_surface_document is not None
     assert in_memory_surface_sink.document is not None
     assert path_surface_sink.document is not None
-    assert _surface_frames_without_timestamps(live_surface_sink.document) == (
+    assert _surface_frames_without_timestamps(live_surface_document) == (
         _surface_frames_without_timestamps(in_memory_surface_sink.document)
     )
-    assert _surface_frames_without_timestamps(live_surface_sink.document) == (
+    assert _surface_frames_without_timestamps(live_surface_document) == (
         _surface_frames_without_timestamps(path_surface_sink.document)
     )
 

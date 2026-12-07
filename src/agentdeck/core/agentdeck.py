@@ -18,8 +18,17 @@ from .provider_call_journal import (
 from ..monitors.base import Monitor
 from .recorder import Recorder
 from .replay import ReplayEngine
-from .session import AgentDeckConfig, SessionContext
+from .session import AgentDeckConfig, SessionContext, _SessionView
 from .types import LogLevel, MatchResult, MatchResults
+from ..utils.outcome import outcome_label
+
+
+def _display_path(path: str) -> str:
+    """Prefer a relative label, retaining absolute paths across Windows drives."""
+    try:
+        return os.path.relpath(path, os.getcwd())
+    except ValueError:
+        return os.path.abspath(path)
 
 
 class AgentDeck:
@@ -30,7 +39,7 @@ class AgentDeck:
         game: Optional[Game] = None,
         spectators: Optional[List[Spectator]] = None,
         recorder: Optional[Recorder] = None,
-        session: Optional[AgentDeckConfig] = None,
+        session: Optional[Union[AgentDeckConfig, SessionContext]] = None,
         runtime_monitors: Optional[List[Monitor]] = None,
         provider_call_journal: Optional[ProviderCallJournal] = None,
     ) -> None:
@@ -41,21 +50,26 @@ class AgentDeck:
             spectators: Spectators attached to every match (statistics, logging, etc.).
             recorder: Optional pre-configured recorder. When omitted a default recorder is
                 created automatically using the session's recording directory.
-            session: Configuration describing seed, logging, and persistence preferences.
+            session: Configuration or an unused SessionContext reserved before preparation.
             runtime_monitors: Additive execution-host observers. These do not
                 become authored session configuration.
             provider_call_journal: Runtime custody backend matching the declared
                 session provider_call_custody policy.
         """
         self.default_game = game
-        self.total_matches = 0
-        self._closed = False  # Idempotence guard for cleanup
+        self._closed = True  # Do not close a context if adoption is rejected.
+        self._initialized = False
 
-        config = session or AgentDeckConfig()
-        self.session = SessionContext.create(config)
+        self._session: SessionContext | _SessionView = (
+            session
+            if isinstance(session, SessionContext)
+            else SessionContext.create(session or AgentDeckConfig())
+        )
+        self._session.activate()
+        self._closed = False
+        config = self._session.config
         self.session_start_time = self.session.started_at
         self.config = self.session.config
-        self.seed = self.session.seed
 
         self.session.ensure_directories()
 
@@ -90,8 +104,11 @@ class AgentDeck:
             provider_call_journal=provider_call_journal,
         )
 
+        self._session = _SessionView(self.console.session_state, self._session)
+
         if self.logger:
             self._log_session_banner(game, spectators)
+        self._initialized = True
 
     # ------------------------------------------------------------------
     # Internal helpers
@@ -111,10 +128,10 @@ class AgentDeck:
         self.logger.info(f"  Max Turns: {self.session.max_turns}")
         self.logger.info(f"  Session ID: {self.session.session_id}")
 
-        rel_log_dir = os.path.relpath(self.session.log_directory, os.getcwd())
+        rel_log_dir = _display_path(self.session.log_directory)
         self.logger.info(f"  Log Directory: {rel_log_dir}")
 
-        rel_record_dir = os.path.relpath(self.session.record_directory, os.getcwd())
+        rel_record_dir = _display_path(self.session.record_directory)
         self.logger.info(f"  Recorder Directory: {rel_record_dir}")
 
         log_level = self.session.log_level
@@ -170,6 +187,7 @@ class AgentDeck:
         base_seed: Optional[int],
         batch_id: str,
         execution_spectators: Optional[List[Spectator]] = None,
+        seed_source: Optional[str] = None,
     ) -> List[MatchResult]:
         """Delegate execution to the console orchestrator.
 
@@ -190,6 +208,7 @@ class AgentDeck:
             seed=base_seed,
             spectators=execution_spectators,
             batch_id=batch_id,
+            _seed_source=seed_source,
         )
 
     def _calculate_costs(self, results: List[MatchResult]) -> tuple:
@@ -222,8 +241,8 @@ class AgentDeck:
 
         if matches_missing_costs and self.logger:
             self.logger.warning(
-                "Cost metadata missing for %d match(es); batch totals may be incomplete.",
-                matches_missing_costs,
+                f"Cost metadata missing for {matches_missing_costs} match(es); "
+                "batch totals may be incomplete."
             )
 
         return total_cost, player_costs
@@ -244,7 +263,7 @@ class AgentDeck:
 
         if len(results) == 1:
             match = results[0]
-            self.logger.info(f"  Winner: {match.winner if match.winner else 'Draw'}")
+            self.logger.info(f"  Winner: {outcome_label(match.winner, match.metadata)}")
             self.logger.info(f"  Total Turns: {match.metadata.get('turns', 'N/A')}")
             self.logger.info(f"  Duration: {match.metadata.get('duration', 0):.2f}s")
         else:
@@ -257,12 +276,19 @@ class AgentDeck:
         total_cost, player_costs = self._calculate_costs(results)
         if player_costs:
             self.logger.info("")
-            self.logger.info("API Costs:")
+            self.logger.info("Recorded API cost subtotals (not invoices):")
             for player_name, cost in player_costs.items():
                 self.logger.info(f"  {player_name}: ${cost:.4f}")
-            self.logger.info(f"  Total: ${total_cost:.4f}")
+            from .usage import combine_coverage
+
+            coverage = combine_coverage(r.metadata["usage_coverage"] for r in results)
+            self.logger.info(
+                f"  Known subtotal: ${coverage['cost']['known_subtotal_usd']:.4f}; total status: {coverage['cost']['status']}"
+            )
             if results:
-                self.logger.info(f"  Average per match: ${total_cost / len(results):.4f}")
+                self.logger.info(
+                    f"  Recorded subtotal per resolved slot: ${total_cost / len(results):.4f}"
+                )
 
         self.logger.info("=" * 70)
 
@@ -329,9 +355,29 @@ class AgentDeck:
                 matches=matches,
             )
 
-        results = self._run_batch(resolved_game, players, matches, base_seed, batch_id, spectators)
-        self.total_matches += len(results)
-        batch_results = MatchResults(results)
+        results = self._run_batch(
+            resolved_game,
+            players,
+            matches,
+            base_seed,
+            batch_id,
+            spectators,
+            seed_source="play_seed" if seed is not None else self.console._session_seed_source,
+        )
+        from .usage import usage_from_events
+
+        for result in results:
+            result.metadata["usage_coverage"] = usage_from_events(
+                result.events, match_id=result.metadata.get("match_id")
+            )
+        self.last_recording_health = self.recorder.delivery_health(results, batch_id)
+        batch_results = MatchResults(results, recording_health=self.last_recording_health)
+        for result in results:
+            result.metadata["recording_health"] = self.last_recording_health
+        if self.last_recording_health["status"] != "complete" and self.logger:
+            self.logger.warning(
+                f"Game results returned with incomplete recording delivery: {self.last_recording_health}"
+            )
 
         if self.logger:
             self.logger.batch_end(
@@ -345,6 +391,27 @@ class AgentDeck:
         self._log_batch_summary(results, batch_results, players)
 
         return batch_results
+
+    def run_checkpointed(
+        self,
+        game: Game,
+        players: List[Player],
+        *,
+        checkpoint: Union[str, os.PathLike],
+        resume: bool = False,
+        seed: Optional[int] = None,
+    ) -> MatchResult:
+        """Run or safely resume one Match, preserving its durable Record prefix.
+
+        Recreate equivalent components when resuming. Provider Players also
+        require the same durable custody journal. A saved seed is used on
+        resume unless explicitly supplied; unsupported or unsafe restoration
+        raises ``CheckpointError`` before another provider dispatch.
+        """
+        resolved_seed = seed if resume or seed is not None else self.session.seed
+        return self.console.run_checkpointed(
+            game, players, checkpoint=checkpoint, resume=resume, seed=resolved_seed
+        )
 
     def replay(
         self,
@@ -381,7 +448,8 @@ class AgentDeck:
             match_data = match  # type: ignore[assignment]
 
         engine = ReplayEngine(match_data)
-        spectator_list = spectators if spectators is not None else self.console.spectators
+        spectator_list = self.console.spectators
+        spectator_list.extend(spectators or [])
         engine.replay(spectator_list, speed)
 
     def replay_batch(
@@ -406,13 +474,26 @@ class AgentDeck:
             self.replay(match=match, spectators=spectators, speed=speed)
 
     @property
+    def session(self):
+        return self._session
+
+    @property
+    def seed(self):
+        return self.session.seed
+
+    @property
+    def total_matches(self) -> int:
+        return self.console.total_matches
+
+    @property
     def elapsed_time(self) -> float:
         """Wall-clock seconds since SESSION_START.
 
         SPEC-AGENTDECK E3: MUST report wall-clock seconds since SESSION_START
         using the session timestamp.
         """
-        return time.time() - self.session_start_time
+        finished_at = self.console.session_state.finished_at
+        return (finished_at if finished_at is not None else time.time()) - self.session.started_at
 
     def get_session_stats(self) -> Dict[str, Any]:
         """Get current session statistics without triggering cleanup.
@@ -450,20 +531,17 @@ class AgentDeck:
 
     def __exit__(self, exc_type, exc_val, exc_tb) -> None:
         """Exit context manager - guaranteed cleanup on context exit."""
-        self._cleanup()
+        self._cleanup(failed=exc_type is not None)
         # Return None (or False) to propagate exceptions
         return None
 
-    def _cleanup(self) -> None:
+    def _cleanup(self, *, failed: bool = False) -> None:
         """Cleanup logic extracted for reuse by both __exit__ and __del__.
 
         Idempotent - safe to call multiple times, only runs once.
         """
         # Guard against double cleanup
         if self._closed:
-            return
-
-        if not hasattr(self, "console"):
             return
 
         try:
@@ -490,15 +568,23 @@ class AgentDeck:
                 self.logger.info("")
                 self.logger.info("Output Directories:")
                 log_path = str(self.session.log_directory)
-                rel_log_path = os.path.relpath(log_path, os.getcwd())
+                rel_log_path = _display_path(log_path)
                 self.logger.info(f"  Logs: {rel_log_path}/")
                 if hasattr(self, "recorder") and self.recorder:
-                    rel_recorder_path = os.path.relpath(self.session.record_directory, os.getcwd())
+                    rel_recorder_path = _display_path(self.session.record_directory)
                     self.logger.info(f"  Recordings: {rel_recorder_path}/")
                 self.logger.info("=" * 70)
         except Exception:
             # Best-effort cleanup - suppress exceptions
             pass
+        finally:
+            close_logger = getattr(getattr(self, "logger", None), "close", None)
+            if callable(close_logger):
+                try:
+                    close_logger()
+                except Exception:
+                    pass  # Cleanup must not replace a gameplay exception.
+            self.session.close(failed=failed or not self._initialized)
 
     def __del__(self) -> None:
         """Best-effort session summary on destruction (fallback for non-context-manager usage)."""

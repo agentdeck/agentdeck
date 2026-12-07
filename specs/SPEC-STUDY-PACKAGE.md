@@ -131,7 +131,9 @@ Portable `StudyExecution` receipt. It MUST include:
 - execution id and status (`complete` or `failed`);
 - group receipts in canonical order;
 - relative Record paths;
-- accumulated usage reported by Assembly executions;
+- accumulated usage reported by Assembly executions, preserving an unavailable
+  `cost_usd` as `null` with its `known_cost_usd` subtotal at group and Study
+  level rather than treating unavailable cost as zero;
 - failure summary when incomplete.
 
 ### Group artifacts

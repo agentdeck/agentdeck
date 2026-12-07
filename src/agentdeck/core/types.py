@@ -14,11 +14,19 @@ All types are designed for JSON serialization and replay compatibility.
 from __future__ import annotations
 
 import copy
+import json
 import random
 import time
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Dict, List, Mapping, Optional, TypedDict
+from typing import Any, Callable, Dict, List, Mapping, Optional, TypedDict
+
+from ..utils.outcome import (
+    has_team_result_scope,
+    summarize_team_outcomes,
+    team_outcomes_from_metadata,
+    validate_team_outcomes,
+)
 
 # ============================================================================
 # Event System Types (SPEC-OBSERVABILITY v1.0.0 §4)
@@ -60,6 +68,7 @@ class EventType(Enum):
 
     # Structural gameplay events (SPEC-OBSERVABILITY §3.2)
     GAMEPLAY = "gameplay"
+    PHASE_RESOLVED = "phase_resolved"
     # DIALOGUE_TURN removed in schema v1.3 - prompt metadata embedded in lifecycle events
 
     # Console events (SPEC-MONITOR v1.0.0 §4.3)
@@ -94,7 +103,8 @@ class EventContext(TypedDict, total=False):
 
     Time semantics:
     - timestamp: Wall-clock time for logging (time.time())
-    - monotonic_time: Monotonic time for duration calculations (time.monotonic())
+    - monotonic_time: Monotonic time for duration calculations (time.monotonic());
+      None during replay when the recording did not retain this clock
 
     Phase semantics:
     - phase_index: Zero-based canonical counter (SPEC-OBSERVABILITY §4.1)
@@ -110,7 +120,7 @@ class EventContext(TypedDict, total=False):
 
     # Timing metadata (present in all events)
     timestamp: float  # Wall-clock time (time.time())
-    monotonic_time: float  # Monotonic clock (time.monotonic())
+    monotonic_time: Optional[float]  # None when unavailable in a replay source
 
 
 @dataclass
@@ -395,6 +405,24 @@ class ActionParseError(Exception):
         super().__init__(f"Action parsing failed: {error_msg}")
 
 
+class ProviderRequestError(RuntimeError):
+    """Transport failure with explicit retry permission and preserved diagnostics."""
+
+    def __init__(self, message: str, *, diagnostic: Dict[str, Any]) -> None:
+        super().__init__(message)
+        self.diagnostic = copy.deepcopy(diagnostic)
+        self.retryable = diagnostic.get("retryable") is True
+
+
+class ProviderResponseProjectionError(RuntimeError):
+    """An SDK response entered custody but could not yield Player answer text."""
+
+    def __init__(self, message: str, *, provider_call: Dict[str, Any], usage_info: Dict[str, Any]):
+        super().__init__(message)
+        self.provider_call = copy.deepcopy(provider_call)
+        self.usage_info = copy.deepcopy(usage_info)
+
+
 class PlayerResponseUnavailableError(RuntimeError):
     """A declared provider call exhausted its attempts without a response."""
 
@@ -542,6 +570,15 @@ class ParseResult:
     retries: Optional[int] = None
     retry_durations: List[float] = field(default_factory=list)
     attempt_durations: List[float] = field(default_factory=list)
+    prompt_composition: Optional[Dict[str, Any]] = None
+
+    def __post_init__(self) -> None:
+        if self.normalized_action is not None and not isinstance(self.normalized_action, str):
+            raise TypeError(
+                "ParseResult.normalized_action must be str or None; use metadata= for action data"
+            )
+        if not isinstance(self.metadata, dict):
+            raise TypeError("ParseResult.metadata must be a dict; use named optional arguments")
 
     def to_action_result(self) -> ActionResult:
         """
@@ -630,6 +667,7 @@ class GameStatus:
     Fields:
         is_over: True if match is complete
         winner: Winner's name (or None for draw/ongoing)
+        team_outcomes: Explicit terminal classifications, separate from individual results
 
     Example:
         status = GameStatus(is_over=True, winner="Alice")
@@ -637,6 +675,13 @@ class GameStatus:
 
     is_over: bool
     winner: Optional[str] = None
+    team_outcomes: Dict[str, str] = field(default_factory=dict)
+
+    def __post_init__(self):
+        """Reject ambiguous or nonterminal team classifications at declaration."""
+        self.team_outcomes = validate_team_outcomes(
+            self.team_outcomes, winner=self.winner, is_over=self.is_over
+        )
 
 
 @dataclass
@@ -653,6 +698,7 @@ class MatchResult:
         events: Complete event stream (for replay)
         seed: Match seed used (for reproducibility)
         metadata: Additional match metadata (players, dialogue, duration, etc.)
+        team_outcomes: Derived copy of metadata['team_outcomes'], when declared
 
     Example:
         result = MatchResult(
@@ -673,6 +719,11 @@ class MatchResult:
     events: List[Event]
     seed: Optional[int]
     metadata: Dict[str, Any]
+
+    @property
+    def team_outcomes(self) -> Dict[str, str]:
+        """Copy the Game's scoped classification from its canonical metadata."""
+        return team_outcomes_from_metadata(self.metadata, winner=self.winner)
 
 
 @dataclass
@@ -730,10 +781,12 @@ class MatchResults:
     Example:
         results = deck.play(game, players, matches=10)
         print(results.summary)
-        print(f"Alice win rate: {results.win_rates['Alice']:.1%}")
+        rate = results.win_rates['Alice']
+        print("Alice win rate unavailable" if rate is None else f"Alice win rate: {rate:.1%}")
     """
 
     matches: List[MatchResult]
+    recording_health: Dict[str, Any] = field(default_factory=dict)
 
     def __len__(self) -> int:
         """Number of matches."""
@@ -756,29 +809,20 @@ class MatchResults:
         return self.matches[0]
 
     @property
-    def win_rates(self) -> Dict[str, float]:
+    def win_rates(self) -> Dict[str, Optional[float]]:
         """
         Calculate win rates for each player.
 
         Returns:
-            Dictionary mapping player name to win rate (0.0-1.0)
+            Player to rate (0.0-1.0), or None without eligible completed games.
         """
-        # Collect all unique player names from match metadata
-        all_players = set()
-        for match in self.matches:
-            if match.metadata and "players" in match.metadata:
-                all_players.update(match.metadata["players"])
+        from .outcomes import statistics
 
-        # Count wins
-        wins = {player: 0 for player in all_players}
-        total = len(self.matches)
-
-        for match in self.matches:
-            if match.winner and match.winner in wins:
-                wins[match.winner] += 1
-
-        # Return win rates (including 0.0 for players with no wins)
-        return {player: count / total if total > 0 else 0.0 for player, count in wins.items()}
+        return {
+            name: value["win_rate"]
+            for name, value in statistics(self.matches)["players"].items()
+            if value["individual_slots"]
+        }
 
     @property
     def summary(self) -> str:
@@ -788,13 +832,27 @@ class MatchResults:
         Returns:
             Multi-line string with match count and win rates
         """
-        rates = self.win_rates
-        total = len(self.matches)
+        from .outcomes import statistics
 
-        lines = [f"Matches played: {total}"]
-        for player, rate in rates.items():
-            wins = int(rate * total)
-            lines.append(f"{player}: {wins}/{total} ({rate:.1%})")
+        stats = statistics(self.matches)
+        lines = [
+            f"Matches played: {len(self.matches)} (resolved slots); completed games: {stats['completed_games']}"
+        ]
+        for player, row in stats["players"].items():
+            if not row["individual_slots"]:
+                continue
+            rate = "unavailable" if row["win_rate"] is None else f"{row['win_rate']:.1%}"
+            lines.append(
+                f"{player}: {row['wins']}/{row['individual_matches']} ({rate}); outcomes: {row['outcomes']}"
+            )
+        for team_id, outcomes in summarize_team_outcomes(self.matches).items():
+            counts = ", ".join(f"{outcome}: {count}" for outcome, count in outcomes.items())
+            lines.append(f"Team {team_id}: {counts}")
+        unclassified_teams = sum(
+            has_team_result_scope(match) and not match.team_outcomes for match in self.matches
+        )
+        if unclassified_teams:
+            lines.append(f"Team Matches without a declared outcome: {unclassified_teams}")
 
         return "\n".join(lines)
 
@@ -802,6 +860,46 @@ class MatchResults:
 # ============================================================================
 # Supporting Types
 # ============================================================================
+
+
+def _immutable_mutation(*args, **kwargs):
+    raise TypeError("Prompt context snapshots are immutable")
+
+
+class _FrozenDict(dict):
+    """Private JSON-compatible snapshot used only at prompt boundaries."""
+
+    __setitem__ = __delitem__ = clear = pop = popitem = setdefault = update = __ior__ = (
+        _immutable_mutation
+    )
+
+    def __deepcopy__(self, memo):
+        return self
+
+    def __reduce__(self):
+        return type(self), (dict(self),)
+
+
+class _FrozenList(list):
+    __setitem__ = __delitem__ = append = clear = extend = insert = pop = remove = reverse = sort = (
+        __iadd__
+    ) = __imul__ = _immutable_mutation
+
+    def __deepcopy__(self, memo):
+        return self
+
+    def __reduce__(self):
+        return type(self), (list(self),)
+
+
+def _freeze_prompt_value(value):
+    if isinstance(value, Mapping):
+        return _FrozenDict({key: _freeze_prompt_value(item) for key, item in value.items()})
+    if isinstance(value, list):
+        return _FrozenList(_freeze_prompt_value(item) for item in value)
+    if isinstance(value, tuple):
+        return tuple(_freeze_prompt_value(item) for item in value)
+    return copy.deepcopy(value)
 
 
 @dataclass(frozen=True)
@@ -829,10 +927,14 @@ class RenderResult:
     text: str
     metadata: Dict[str, Any] = field(default_factory=dict)
 
-    def __post_init__(self) -> None:
-        from ._immutable import freeze_metadata
-
-        object.__setattr__(self, "metadata", freeze_metadata(self.metadata))
+    def __post_init__(self):
+        metadata = {} if self.metadata is None else self.metadata
+        if not isinstance(metadata, dict):
+            raise TypeError("RenderResult.metadata must be a JSON-serializable dict")
+        # Validate before the Player is called, and preserve the public JSON-native
+        # snapshot contract (including tuple/list and object-key normalisation).
+        snapshot = json.loads(json.dumps(metadata, allow_nan=False))
+        object.__setattr__(self, "metadata", _freeze_prompt_value(snapshot))
 
 
 # ============================================================================
@@ -868,8 +970,8 @@ class PromptContext:
     Immutable context passed to custom providers during prompt composition.
 
     Per SPEC-PROMPT-BUILDER v0.4.0 §6 PS1, this context is frozen to prevent
-    providers from mutating state mid-composition. The extras field is wrapped
-    in MappingProxyType during construction to ensure true immutability.
+    providers from mutating state mid-composition. Nested JSON metadata and extras are snapshotted during construction;
+    providers cannot mutate the executing turn context.
 
     Fields:
         phase: Lifecycle phase (HANDSHAKE/TURN/CONCLUSION)
@@ -878,7 +980,7 @@ class PromptContext:
         controller_format: Action controller format instructions
         handshake_controller_format: Handshake controller format instructions
         turn_context: Optional turn execution metadata
-        extras: Additional researcher-provided data (immutable via MappingProxyType)
+        extras: Additional researcher-provided data (immutable JSON snapshot)
 
     Example:
         def hint_provider(ctx: PromptContext) -> str:
@@ -887,8 +989,7 @@ class PromptContext:
             return ""
 
     Note: Cannot modify fields after creation due to frozen=True. The extras
-          field is a read-only mapping (MappingProxyType) to prevent providers
-          from mutating it via ctx.extras[key] = value.
+          field and its nested JSON containers are read-only snapshots.
     """
 
     phase: LifecyclePhase
@@ -897,7 +998,14 @@ class PromptContext:
     controller_format: str
     handshake_controller_format: Optional[str]
     turn_context: Optional[TurnContext]
-    extras: Mapping[str, Any]  # Immutable via MappingProxyType
+    extras: Mapping[str, Any]
+
+    def __post_init__(self):
+        object.__setattr__(self, "extras", _freeze_prompt_value(self.extras))
+        if self.turn_context is not None:
+            snapshot = object.__new__(_FrozenTurnContext)
+            snapshot.__dict__.update(copy.deepcopy(self.turn_context.__dict__))
+            object.__setattr__(self, "turn_context", snapshot)
 
 
 @dataclass
@@ -1086,6 +1194,7 @@ class TurnContext:
         duration: Turn duration in seconds
         rng_seed: Optional RNG seed for this turn
         rng_label: Optional RNG label for debugging
+        decision_id: Optional stable simultaneous decision-slot identity
 
     Example:
         ctx = TurnContext(
@@ -1107,6 +1216,7 @@ class TurnContext:
     duration: float
     rng_seed: Optional[int] = None
     rng_label: Optional[str] = None
+    decision_id: Optional[str] = None
 
     @property
     def phase_index(self) -> int:
@@ -1138,7 +1248,18 @@ class TurnContext:
             payload["rng_seed"] = self.rng_seed
         if self.rng_label:
             payload["rng_label"] = self.rng_label
+        if self.decision_id is not None:
+            payload["decision_id"] = self.decision_id
         return payload
+
+
+class _FrozenTurnContext(TurnContext):
+    """Provider-facing copy; the executing mechanic retains its mutable context."""
+
+    __setattr__ = __delattr__ = _immutable_mutation
+
+    def __deepcopy__(self, memo):
+        return self
 
 
 class RandomGenerator:
@@ -1254,8 +1375,6 @@ class LogLevel(Enum):
 # ============================================================================
 # Legacy Types (Backward Compatibility)
 # ============================================================================
-
-from typing import Callable
 
 ReplaySpeed = Callable[[float, float], float]
 """Legacy type for replay speed functions. Will be removed in future versions."""

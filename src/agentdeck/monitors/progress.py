@@ -11,9 +11,11 @@ from __future__ import annotations
 
 import sys
 import time
+import threading
 from typing import Literal, Optional
 
 from ..core.types import Event
+from ..utils.outcome import outcome_label
 from .base import Monitor
 
 
@@ -79,6 +81,7 @@ class ProgressMonitor(Monitor):
                 - verbose: Detailed worker start/complete/fail logs
         """
         super().__init__()
+        self._progress_lock = threading.Lock()
         self.mode = mode
 
         # Batch state
@@ -95,27 +98,28 @@ class ProgressMonitor(Monitor):
 
     def on_console_batch_start(self, event: Event) -> None:
         """Display batch start message and reset state."""
-        data = event.data
-        self._batch_id = data["batch_id"]
-        self._batch_start_time = time.time()
-        self._total = data["total_matches"]
-        self._completed = 0
-        self._failed = 0
-        self._match_durations = []
-        self._workers_started = 0
+        with self._progress_lock:
+            data = event.data
+            self._batch_id = data["batch_id"]
+            self._batch_start_time = time.time()
+            self._total = data["total_matches"]
+            self._completed = 0
+            self._failed = 0
+            self._match_durations = []
+            self._workers_started = 0
 
-        if self.mode in ("normal", "verbose"):
-            mode = data.get("mode", "sequential")
-            concurrency = data.get("concurrency", 1)
+            if self.mode in ("normal", "verbose"):
+                mode = data.get("mode", "sequential")
+                concurrency = data.get("concurrency", 1)
 
-            msg = f"🚀 Starting batch: {self._total} match"
-            if self._total != 1:
-                msg += "es"
+                msg = f"🚀 Starting batch: {self._total} match"
+                if self._total != 1:
+                    msg += "es"
 
-            if mode == "parallel":
-                msg += f" (concurrency={concurrency})"
+                if mode == "parallel":
+                    msg += f" (concurrency={concurrency})"
 
-            print(msg, flush=True)  # Flush immediately for real-time output
+                print(msg, flush=True)  # Flush immediately for real-time output
 
     def on_console_batch_progress(self, event: Event) -> None:
         """
@@ -123,84 +127,98 @@ class ProgressMonitor(Monitor):
 
         Called at least once per completed match.
         """
-        data = event.data
-        self._completed = data["completed"]
+        with self._progress_lock:
+            data = event.data
+            self._completed = data["completed"]
 
-        if self.mode == "quiet":
-            # Progress bar: [████████░░░░░░░░░░░░] 42/100 (42%)
-            self._display_progress_bar()
+            if self.mode == "normal":
+                self._display_milestone_progress()
+            if self.mode == "quiet":
+                # Progress bar: [████████░░░░░░░░░░░░] 42/100 (42%)
+                self._display_progress_bar()
 
     def on_console_worker_start(self, event: Event) -> None:
         """Log worker start. Verbose mode shows per-worker details, normal mode shows initial progress."""
-        self._workers_started += 1
+        with self._progress_lock:
+            self._workers_started += 1
 
-        if self.mode == "verbose":
-            # Verbose: Show each worker starting
-            data = event.data
-            match_index = data["match_index"]
-            worker_id = data.get("worker_id", match_index)
-            print(f"  ▶ Worker {worker_id}: Starting match {match_index}", flush=True)
-        elif self.mode == "normal" and self._workers_started == 1:
-            # Normal: Show "Executing..." message once when first worker starts
-            print(f"  ⏳ Executing matches...", flush=True)
+            if self.mode == "verbose":
+                # Verbose: Show each worker starting
+                data = event.data
+                match_index = data["match_index"]
+                worker_id = data.get("worker_id", match_index)
+                print(f"  ▶ Worker {worker_id}: Starting match {match_index}", flush=True)
+            elif self.mode == "normal" and self._workers_started == 1:
+                # Normal: Show "Executing..." message once when first worker starts
+                print(f"  ⏳ Executing matches...", flush=True)
 
     def on_console_worker_complete(self, event: Event) -> None:
         """Log worker completion and update progress."""
-        data = event.data
-        duration = data.get("duration", 0)
-        self._match_durations.append(duration)
+        with self._progress_lock:
+            data = event.data
+            duration = data.get("duration", 0)
+            self._match_durations.append(duration)
 
-        if self.mode == "normal":
-            # Update every 10% milestone or final match
-            self._display_milestone_progress()
-
-        elif self.mode == "verbose":
-            # Detailed worker completion log
-            worker_id = data.get("worker_id", data.get("match_index", "?"))
-            winner = data.get("winner") or "Draw"
-            turns = data.get("turns", "?")
-            print(
-                f"  ✓ Worker {worker_id}: Complete | "
-                f"Winner: {winner} | {turns} turns | {duration:.2f}s",
-                flush=True,
-            )
+            if self.mode == "verbose":
+                # Detailed worker completion log
+                worker_id = data.get("worker_id", data.get("match_index", "?"))
+                winner = outcome_label(data.get("winner"), data)
+                result_label = (
+                    "Team outcomes"
+                    if "team_outcomes" in data and data.get("winner") is None
+                    else "Winner"
+                )
+                turns = data.get("turns", "?")
+                counts = f"{turns} turns"
+                if "resolved_phase_count" in data:
+                    counts = (
+                        f"{data.get('decision_count', '?')} decision slots; "
+                        f"{turns} observed phases; {data['resolved_phase_count']} resolved phases"
+                    )
+                print(
+                    f"  ✓ Worker {worker_id}: Complete | "
+                    f"{result_label}: {winner} | {counts} | {duration:.2f}s",
+                    flush=True,
+                )
 
     def on_console_worker_failed(self, event: Event) -> None:
         """Log worker failure."""
-        data = event.data
-        self._failed += 1
+        with self._progress_lock:
+            data = event.data
+            self._failed += 1
 
-        if self.mode != "quiet":
-            worker_id = data.get("worker_id", data.get("match_index", "?"))
-            error_type = data.get("error_type", "Error")
-            error_msg = data.get("error_message", "Unknown error")
-            print(f"  ✗ Worker {worker_id}: FAILED | {error_type}: {error_msg}", flush=True)
+            if self.mode != "quiet":
+                worker_id = data.get("worker_id", data.get("match_index", "?"))
+                error_type = data.get("error_type", "Error")
+                error_msg = data.get("error_message", "Unknown error")
+                print(f"  ✗ Worker {worker_id}: FAILED | {error_type}: {error_msg}", flush=True)
 
     def on_console_batch_complete(self, event: Event) -> None:
         """Display batch completion summary."""
-        data = event.data
-        duration = data.get("duration", 0)
-        avg_duration = data.get("avg_match_duration", 0)
-        completed = data.get("completed", self._completed)
-        total = data.get("total", self._total)
-        failed = data.get("failed", self._failed)
+        with self._progress_lock:
+            data = event.data
+            duration = data.get("duration", 0)
+            avg_duration = data.get("avg_match_duration", 0)
+            completed = data.get("completed", self._completed)
+            total = data.get("total", self._total)
+            failed = data.get("failed", self._failed)
 
-        if self.mode == "quiet":
-            # Newline after progress bar
-            print(flush=True)
+            if self.mode == "quiet":
+                # Newline after progress bar
+                print(flush=True)
 
-        # Completion message
-        print(
-            f"🎉 Batch complete: {completed}/{total} match"
-            + ("es" if total != 1 else "")
-            + f" | Duration: {self._format_duration(duration)} | "
-            + f"Avg: {avg_duration:.2f}s/match",
-            flush=True,
-        )
+            # Completion message
+            print(
+                f"🎉 Batch complete: {completed}/{total} match"
+                + ("es" if total != 1 else "")
+                + f" | Duration: {self._format_duration(duration)} | "
+                + f"Avg: {avg_duration:.2f}s/match",
+                flush=True,
+            )
 
-        # Failure warning
-        if failed > 0:
-            print(f"⚠️  {failed} match" + ("es" if failed != 1 else "") + " failed", flush=True)
+            # Failure warning
+            if failed > 0:
+                print(f"⚠️  {failed} match" + ("es" if failed != 1 else "") + " failed", flush=True)
 
     def _display_progress_bar(self) -> None:
         """Display single-line progress bar (quiet mode)."""

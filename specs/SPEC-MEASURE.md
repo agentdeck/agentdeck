@@ -1,8 +1,8 @@
-# SPEC-MEASURE v0.1.0
+# SPEC-MEASURE v0.2.0
 
 > Status: Final
-> Version: 0.1.0
-> Last Updated: 2026-08-28
+> Version: 0.2.0
+> Last Updated: 2026-11-17
 > Implementation: ✅ Implemented
 > Review State: approved by maintainer for the Research-axis wave
 > Audience: Study authors, Measure authors, Research-layer implementers, reviewers
@@ -116,6 +116,11 @@ Contract:
   `entrypoint`; automatic Game/scorer discovery is forbidden.
 - `parameters`: canonical JSON with finite numbers and no paths, credentials, or
   ambient values.
+- `analysis_eligibility`: `completed_records` (default) or `observed_records`.
+  The default rejects failed/unavailable Records and incomplete selected runs.
+  `observed_records` explicitly accepts those observations for authored handling.
+  Both require complete planned slot membership. This is input eligibility, not
+  scientific or Finding eligibility (`SPEC-EVIDENCE-OBSERVED-FAILURES`).
 - `artifacts`: package-relative source files needed by custom code. Every local
   module, helper, template, data file, or other package-local source whose
   change can affect output MUST be declared; importing undeclared local source
@@ -155,6 +160,10 @@ Contains:
 `measure_sha256` covers only the transformation and everything materially
 required to reproduce it. It MUST NOT cover Study id, execution plan, corpus,
 Cell scope, assumptions, output location, or timestamps.
+
+Non-default analysis eligibility enters identity. Omitted and explicit
+`completed_records` declarations retain the original canonical declaration shape
+and identity; `observed_records` changes identity.
 
 Local source paths MAY exist on the Python object but MUST serialize relatively
 or be omitted. Every value reachable from PreparedMeasure MUST be immutable or a
@@ -250,6 +259,9 @@ evaluate_measure(prepared: PreparedMeasure, corpus: RecordCorpus) -> MeasureOutp
 ### `evaluate_measure`
 
 - MUST require exact corpus and Measure identities.
+- MUST reject incomplete planned membership or input incompatible with declared
+  analysis eligibility before invoking Measure code. Evidence derivation instead
+  seals unavailable Evidence for these anticipated input conditions.
 - MUST expose deeply immutable Record payloads and parameters to Measure code.
 - MUST validate every result, finite value, support count, dimension, and any
   SourceLocator that the Measure returns.
@@ -307,6 +319,10 @@ dependency declaration, or scientifically correct.
 17. **ME17 — Location neutrality:** the same declaration and artifacts MUST
     prepare to the same Measure identity whether selected directly, referenced
     by a Game Research Profile, or stored beside a Study.
+18. **ME18 — Explicit failure handling:** failed observations require authored
+    `observed_records` eligibility; missing slots never become observations.
+    Accepting failures MUST NOT imply score-zero substitution or available
+    performance results. The Measure author owns denominator and result handling.
 
 ## 9. Data Flow & Interaction
 
@@ -433,3 +449,4 @@ Acceptance requires:
 - `SPEC-STUDY-PACKAGE` source/output separation
 - [`SPEC-EVIDENCE`](SPEC-EVIDENCE.md)
 - [`SPEC-GAME-RESEARCH-PROFILE`](SPEC-GAME-RESEARCH-PROFILE.md)
+- [Research architecture](../docs/research-arc.md)

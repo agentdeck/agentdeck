@@ -53,6 +53,8 @@ class FixedDamageGame(TurnBasedGame):
 
     SUPPORTED_INFORMATION_LEVELS = {"full", "partial"}
 
+    CHECKPOINT_SUPPORT = "canonical-state-v1"
+
     def __init__(
         self,
         max_health: int = 100,

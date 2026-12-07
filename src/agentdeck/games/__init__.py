@@ -1,5 +1,5 @@
 """Game implementations for AgentDeck."""
 
-from .examples import FixedDamageGame, HiddenSignalGame
+from .examples import BattleGame, FixedDamageGame
 
-__all__ = ["FixedDamageGame", "HiddenSignalGame"]
+__all__ = ["BattleGame", "FixedDamageGame"]

@@ -1,9 +1,9 @@
 # SPEC-GAME-MECHANIC-TURN-BASED: Turn-Based Game Mechanic Contract
 
 > Status: Final
-> Version: 2.0.0
-> Last Updated: 2026-03-17
-> Implementation: ✅ Complete (Phase 6-8 compliance verified)
+> Version: 2.0.2
+> Last Updated: 2026-11-01
+> Implementation: Implemented
 > Audience: Game authors implementing turn-based mechanics, core contributors, tooling authors
 
 ## 1. Purpose
@@ -15,7 +15,7 @@
 - Builds on `SPEC-GAME.md`: Games own rules/state; mechanics own execution.  
 - Extends `SPEC-CONSOLE.md`: Console orchestrates handshakes + lifecycle, then delegates to `game.run(runtime, players)`.  
 - Relies on `SPEC-MATCH-RUNTIME.md`: runtime object exposes event emission, recorder access, RNG, parse-failure helper, validation utilities.  
-- Non-goals: Simultaneous or real-time mechanics (future specs), player decision logic (`SPEC-PLAYER.md`), recorder schema (`SPEC-RECORDER.md`).
+- Non-goals: Simultaneous mechanics (`SPEC-GAME-MECHANIC-SIMULTANEOUS`), real-time mechanics, player decision logic (`SPEC-PLAYER.md`), recorder schema (`SPEC-RECORDER.md`). Existing sequential payloads, RNG labels and behavior remain unchanged by the simultaneous integration.
 
 ## 3. Responsibilities
 - **TurnBasedGame class**  
@@ -95,7 +95,7 @@ class TurnLoop:
        - Call `game.get_events(...)` and emit each via runtime.  
        - Call `game.validate_state` after update.  
    1.4 Return `TurnResult(final_state, events, truncated_by_max_turns)`.
-2. `TurnLoop` MUST respect runtime.max_turns; when exceeded, set `truncated_by_max_turns=True`.
+2. `TurnLoop` MUST respect runtime.max_turns; when the limit prevents another turn before terminal Game status, set `truncated_by_max_turns=True`. A terminal result on the last permitted turn is not truncated. Console finalizes this external-limit result with `metadata.outcome="truncated"` under SPEC-CONSOLE; it does not imply a Game draw.
 3. `TurnLoop` MUST restore any temporary bindings (EventFactory/GameEventEmitter) even on error.
 
 ### 4.3 `TurnResult`
@@ -181,3 +181,10 @@ class TurnContext:
 - Built by `TurnLoop` and passed to runtime hooks (`record_turn`, `handle_parse_failure`, `validate_state`).  
 - Mechanics overriding `run()` MUST produce an equivalent structure so recorder/replay remain consistent.  
 - Future fields may be added; consumers must treat unknown attributes defensively.
+
+## Checkpoint boundaries
+
+Under `SPEC-CHECKPOINT`, TurnLoop persists the canonical state after each fully
+completed turn, including custom events, status evaluation, counter advancement,
+and the end hook. Resume starts from that persisted state and retains completed
+turns without reissuing their decisions. Ordinary execution remains unchanged.

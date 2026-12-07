@@ -1,7 +1,7 @@
 # Specification Authoring Guidelines
 
-> Status: Final v1.0.0  
-> Last Updated: 2025-01-22  
+> Status: Final v1.0.2\
+> Last Updated: 2026-12-06\
 > Purpose: Align specification writing with AgentDeck product & engineering philosophy  
 > References: [`SPEC.md`](./SPEC.md), [`CONTRIBUTING.md`](../CONTRIBUTING.md), [`specs/_template.md`](./_template.md)
 
@@ -81,6 +81,13 @@ support:
 10. **Review cadence**  
     - Treat specs like code: design review before marking “Final”.  
     - Keep spec + implementation in sync (spec-first workflow).  
+    - Approval identifies the revision and scope. Spec approval, implementation,
+      and validation are distinct states; none implies the others. Conformance
+      evidence identifies the revision it verified.
+    - Open decisions affecting behavior within scope prevent approval. Keep
+      proposed amendments in a separate draft or an unapproved revision while
+      preserving the approved revision as a reference. Out-of-scope future ideas
+      may remain as non-normative references.
 
 ## 2c. Lean Specification Writing
 
@@ -187,26 +194,24 @@ But even in rationale, focus on **tradeoffs** and **alternatives considered**, n
 
 ---
 
-## 2b. When NOT to Spec
+## 2b. Specification Coverage
 
-Not every component needs a full specification. Skip the spec for:
+Before implementing, identify the approved spec covering the behavior. If a
+change introduces or alters behavior outside that coverage, specify it and
+obtain approval first. Experiments can use small specs with explicit outcomes,
+boundaries, and acceptance.
 
-- **Simple utilities**: Pure, single-purpose helpers documented by type hints and docstrings.
-- **CRUD wrappers**: Straightforward data access without domain decisions.
-- **Rapid prototypes**: Code still exploring requirements (capture intent in a design note instead).
-- **Thin adapters**: Pass-through wrappers with no business logic.
+Utilities, CRUD wrappers, and pass-through adapters are covered by the approved
+spec of their owning component. Uncovered behavior requires an amendment or a
+new spec before implementation, not a spec for every file or function.
 
-Reserve specs for components with:
-
-- Cross-cutting impact across modules.
-- Non-trivial lifecycle/state machines.
-- Public or stable APIs that external users depend on.
-- Reproducibility or observability guarantees.
-- Subtle invariants that tests must exercise.
+Contract-restoring fixes, behavior-preserving refactors, and editorial changes
+use existing authority; they do not require duplicate specs. Ambiguities about
+behavior return to the specification before being resolved in code.
 
 ---
 
-## 3. Quality Checklist (Draft)
+## 3. Quality Checklist
 
 Before marking a spec "Final", ensure:
 
@@ -221,7 +226,7 @@ Before marking a spec "Final", ensure:
 - [ ] **Examples**: Demonstrate happy path + key edge case, runnable with current codebase.
 - [ ] **Testing strategy**: Maps directly to invariants at behavioral level (not specific file names unless they exist).
 - [ ] **Design rationale**: Records key decisions and alternatives.
-- [ ] **Open questions**: Captured (if any) with TODOs or future spec references.
+- [ ] **Open questions**: No unresolved behavioral decisions within the approved scope; future ideas and draft amendments remain non-normative.
 - [ ] **Cross-links**: References relevant philosophy sections (`SPEC.md`, `CONTRIBUTING.md`, other specs).
 - [ ] **LLM coverage** (if applicable): Player pipeline specs address model integration, cost tracking, retries, metadata.
 
@@ -331,24 +336,10 @@ Use these patterns as litmus tests while drafting.
 
 ---
 
-## 6. Open Questions for Discussion
+## 6. Maintaining These Guidelines
 
-- Should specs include explicit "Version Compatibility" / "Deprecations" sections?
-- How strict should we be with example completeness (fully runnable vs illustrative pseudo-code)?
-- What cadence should we set for spec audit cycles (quarterly, per release, per major change)?
-- Do we want specs to double as user-facing docs (maybe trimmed versions for docs site)?
-- Should we create a `specs/index.md` registry linking all specs?
-- Do we need additional LLM-specific guidelines (e.g., minimum telemetry, retry budgets)?
-- Should we standardise spec version numbers beyond git history (e.g., banner fields)?
-
----
-
-## 7. Next Steps
-
-1. Gather feedback from the people reviewing the change.
-2. Iterate on checklist & template alignment.
-3. Finalize this guideline doc (mark Status as "Final").
-4. Reference it from the relevant spec or issue once agreed.
-5. Begin drafting SPEC-AGENTDECK.md using these guidelines.
-
-> _Please add comments, suggestions, or objections so we converge on a shared spec-writing discipline before diving into SPEC-AGENTDECK._  
+Follow the approved contribution workflow in
+[CONTRIBUTING.md](../CONTRIBUTING.md). Proposed changes to specification policy
+remain separate from the current contract until reviewed and approved. Record
+review history in commits and review artifacts; keep this document focused on
+the active authoring guidance.

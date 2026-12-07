@@ -1,5 +1,5 @@
 """
-AgentDeck Zero-Dependency Demo
+AgentDeck Provider-Free Demo
 
 Purpose:
     Run AgentDeck end-to-end with no API keys or external SDKs. Uses MockPlayer

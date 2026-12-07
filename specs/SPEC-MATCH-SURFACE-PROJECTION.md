@@ -1,9 +1,9 @@
 # SPEC-MATCH-SURFACE-PROJECTION: Match Surface Projector
 
 > Status: Final
-> Version: 0.4.0
-> Last Updated: 2026-08-14
-> Implementation: ✅ Lifecycle projection implemented in `agentdeck.spectators.match_surface`
+> Version: 0.7.0
+> Last Updated: 2026-11-01
+> Implementation: Implemented
 > Review State: consensus-approved
 > Audience: Core contributors, spectator authors, artifact pipeline maintainers
 
@@ -148,86 +148,6 @@ Imported `highlights` become normal Match Surface markers:
 
 Sidecar `turn` values are 1-based viewer turns. The imported marker `phase_index` MUST be `turn - 1`. Sidecar `transcript`, when present, remains in the sidecar and MUST NOT be embedded in the Match Surface artifact.
 
-## 4.5 Player Stack Projection (Phase A Draft)
-
-> Draft amendment, not yet implemented. This section defines the proposed
-> protocol shape for Phase B implementation and Phase C tests.
-
-Match Surface `players[]` MAY include a redacted, record-derived agent stack
-subset so universal AgentDeck layers can present agent identity without parsing
-display names or importing editorial labels.
-
-```python
-MatchSurfacePlayer = {
-    "name": "FlashLite-RC-RISK",
-    "type": "GeminiPlayer",
-    "stack": {
-        "provider": "google",
-        "model": "gemini-2.5-flash-lite",
-        "controller": "ReasoningController",
-        "renderer": "TextRenderer",
-        "temperature": 0.2,
-    },
-    "economics": {
-        "total_cost": 0.00358,
-    },
-}
-```
-
-`stack` fields describe the configured agent. `economics` fields describe the
-execution of this match. Projectors MUST keep these meanings separate.
-`frame.economics` remains per-decision. `players[].economics` is a per-player
-aggregate for the completed match. The document-level `economics` object is a
-match-level aggregate across players/frames.
-
-Field source rules:
-
-- `name` and `type` come from record/player metadata.
-- `stack.model`, `stack.controller`, `stack.renderer`, and `stack.temperature`
-  MAY be projected when present in record-derived player summaries, player
-  configuration snapshots, or canonical live player metadata.
-- `stack.provider` MAY be projected when present as canonical player metadata
-  such as an explicit provider field or provider-backed player constant. It
-  MUST NOT be inferred from `player.name`.
-- Additional configuration fields such as `stack.max_tokens` MAY be projected
-  only when they are explicitly captured by Recorder/player metadata and allowed
-  by the active redaction policy. They are not part of the minimal stack shape.
-- `economics.total_cost` MAY be projected when present in finalized per-player
-  match cost metadata or record-derived player summaries.
-- Any `stack` or `economics` field MAY be omitted by source absence or redaction.
-
-Views MUST handle omitted fields as absence. Views and projectors MUST NOT infer
-provider, model, controller, renderer, tier, role, cost, or latency from
-`player.name`.
-
-Editorial agent labels belong under `curation.agents`, not `players[]`:
-
-```python
-MatchSurfaceCuration = {
-    "version": 1,
-    "subtitle": "Short replay subtitle",
-    "synopsis": "Replay synopsis for viewer selection and context.",
-    "agents": {
-        "FlashLite-RC-RISK": {
-            "role_label": "risk-grounded reasoning stack",
-            "tier_label": "lower-cost challenger",
-            "source": {
-                "type": "curation_sidecar",
-                "artifact": "match_123.meta.json",
-            },
-        },
-    },
-    "source": {
-        "type": "curation_sidecar",
-        "artifact": "match_123.meta.json",
-    },
-}
-```
-
-`curation.agents` MAY be composed with `players[]` on screen, but MUST remain
-separate in the artifact. Agent identity is evidence when record-derived. Agent
-meaning is editorial when curated. The two MUST NOT be flattened into one source.
-
 ## 5. Public API
 
 ### 5.1 MatchSurfaceProjector
@@ -289,7 +209,7 @@ class MatchSurfaceSink(Protocol):
 2. **MSP2 Core Event Input**: The projector consumes Core events only. It MUST NOT parse raw recorder files directly.
 3. **MSP3 Gameplay Canonicality**: The projector assumes `SPEC-GAMEPLAY-EVENT-DATA.md` canonical gameplay data and MUST NOT normalize old v1.3 gameplay shapes.
 4. **MSP4 Live/Replay Equivalence**: The same match through `.play()`, `.replay(match=...)`, and `.replay(path=...)` MUST produce equivalent Match Surface documents, ignoring explicitly allowed source timestamps.
-5. **MSP5 Presentation, Not Research**: The projector MAY compute mechanical convenience data, such as state deltas and costs, but MUST NOT compute research findings.
+5. **MSP5 Presentation, Not Research**: The projector MAY compute mechanical convenience data, such as state deltas and costs, but MUST NOT compute research findings. Document-level economics cover all observed Match phases: handshake, gameplay, conclusion, parse failures and terminal failed-response receipts. Calls, recorded token/cost/latency scalars and known cost subtotals MUST use the same Match/Player/call identity and deduplicate repeated projections. Missing usage or dispatched attempts without represented consumption leave totals unavailable; `known_total_cost` retains only the available subtotal (SPEC-PRICING). These scalar aliases preserve recorded values without repricing them; the structured coverage retains its explicit cost-estimate basis. Per-frame economics remain attached to the originating decision only.
 6. **MSP6 Marker Provenance**: Every marker MUST declare whether it was computed by projection or imported from upstream.
 7. **MSP7 Redaction Mechanism**: Core provides a redaction-capable projection/sink mechanism. Redaction rules are owned by the caller and MUST apply before every externally emitted `start`, `frame`, or `finish` payload.
 8. **MSP8 Sink Isolation**: Sink failures MUST be isolated like spectator failures: logged and surfaced without corrupting playback or game execution.
@@ -305,17 +225,13 @@ an `agent_self_report`, never as a research finding.
 13. **MSP13 Lifecycle Parity**: Live and replay projections MUST preserve the
 same handshake, gameplay, and conclusion content given equivalent records.
 
-### 6.2 Player Projection Invariants
+At Match end, the projector preserves explicit `usage_coverage` and `cost_status`
+from result metadata, including incomplete recording coverage. When these fields
+are absent in a live or in-memory result, it fills them from its observed usage
+without mutating the result. `economics.coverage` reflects the same coverage fact.
 
-The following invariants are proposed by the §12 Phase A amendment. They are not
-implemented by the v0.2.0 baseline until Phase B/C work lands.
+### 6.2 Execution Audit Projection Invariant
 
-14. **MSP14 Agent Stack Projection**: When record-derived player metadata is available, `players[]` SHOULD include a redacted `stack` subset suitable for viewer-facing display.
-15. **MSP15 Editorial Separation**: `players[]` MUST contain only record-derived or redacted projection fields. Editorial labels MUST NOT be embedded into `players[]`.
-16. **MSP16 No Name Parsing**: Projectors and views MUST NOT infer provider, model, controller, renderer, tier, role, economics, or latency from `player.name`.
-17. **MSP17 Redaction Safety**: Redactors MAY remove any player `stack` or `economics` field before public export. Views MUST handle missing fields as absence.
-18. **MSP18 Curation Agents**: Static export MAY import `curation.agents` from a sidecar. These labels MUST carry source provenance and MUST remain separate from record-derived player fields.
-19. **MSP19 Live/Replay Shape**: Given equivalent source metadata and redaction policy, live and replay projection MUST emit equivalent `players[]` shape.
 20. **MSP20 Execution Audit Projection**: Frames MUST preserve canonical `turn_context` and the unmodified `interaction.provider_call` when present. Lifecycle projections MUST preserve provider-call and retry provenance without reconstructing absent data.
 
 ## 7. Data Flow & Interaction
@@ -380,13 +296,6 @@ assert sink.document["frames"][0]["action"]["value"] == "ATTACK"
 - Unit-test marker provenance rules.
 - Unit-test static export propagation of `migration_provenance`.
 - Unit-test static export sidecar import for curation metadata and highlight markers.
-- Phase A draft tests once implemented:
-  - Recorder persistence of replay-safe stack fields required for static export
-  - stack/economics projection from record-derived `player_summaries` and live player metadata
-  - absence behavior when stack fields are missing or redacted
-  - no-name-parsing guard using display names that look meaningful but lack source metadata
-  - `curation.agents` import and provenance preservation
-  - live/replay `players[]` shape equivalence given equivalent source metadata and redaction policy
 
 ## 11. Design Rationale
 
@@ -394,61 +303,13 @@ assert sink.document["frames"][0]["action"]["value"] == "ATTACK"
 - Viewer-facing consumers should consume a stable Match Surface protocol rather than parse Core recorder internals.
 - A sink interface keeps static artifacts and future streaming on the same projection contract without building streaming features now.
 - Static export imports sidecars at the artifact boundary so `MatchSurfaceProjector` remains a Core event spectator and never parses recorder or sidecar files directly.
-- The Phase A draft keeps agent configuration (`stack`) separate from match execution metrics (`economics`) so identity and outcome evidence do not collapse into a flat display object.
-- Editorial labels such as "lower-cost challenger", "premium model", "risk-aware", or "action-only baseline" live in curation/report layers because they are product interpretation, not Core facts.
 
-## 12. Phase A Draft Amendment: Player Stack Projection
+## 12. Related Draft (Non-Normative)
 
-The AgentDeck Layer in downstream viewer surfaces needs to show agent identity
-without depending on game stages, display-name conventions, or editorial
-curation. The current baseline `players[]` shape is intentionally lightweight,
-but public product/viewer surfaces need a stable way to present facts such as
-model, controller, renderer, and finalized per-player cost when those facts are
-already present in Core-derived metadata.
-
-This amendment is specification-only. It does not implement projector
-enrichment, sidecar parsing for `curation.agents`, public redaction policy, or
-viewer UI changes. It also does not by itself change Recorder persistence; static
-replay exports can only project fields that the record has preserved.
-
-### 12.1 Proposed Contract
-
-- `players[]` MAY include the `stack` and `economics` nested objects defined in
-  §4.5.
-- `stack` MUST be sourced from record-derived player summaries, player
-  configuration snapshots, or canonical live player metadata.
-- `economics` MUST be sourced from finalized match metadata, record-derived
-  summaries, or mechanically accumulated usage/cost data.
-- `curation.agents` MAY provide role/tier/product labels with source
-  provenance.
-- Views MAY compose record-derived `players[]` and editorial `curation.agents`
-  visually, but MUST preserve their different provenance in the artifact and in
-  inspectable disclosures.
-
-### 12.2 Non-Goals
-
-- Do not add `role_label`, `tier_label`, "cheap stack", "premium model",
-  "risk-aware", or "upset" labels to Core player summaries.
-- Do not parse provider/model/controller/tier from player display names.
-- Do not require all historical records to gain stack fields.
-- Do not require the Core projector to compute behavioral findings.
-- Do not implement UI, claims negotiation, AI commentary, or public report
-  behavior in this Core amendment.
-
-### 12.3 Open Questions For Phase B
-
-- Should `SPEC-RECORDER` and its implementation be tightened so replay records
-  persist the same replay-safe stack subset that live projection can see from
-  player objects, including `temperature` from player summaries/config and
-  `provider` from provider-backed player metadata?
-- Should `max_tokens` remain an optional Recorder/player configuration field, or
-  should a separate `SPEC-PLAYER` amendment promote it into the mandatory player
-  summary contract?
-- Should `curation.agents` be keyed only by `player.name`, or should future
-  records expose stable player IDs to avoid ambiguity in unusual duplicate-name
-  scenarios?
-- Which public redaction profiles should hide model/provider/controller details
-  while preserving enough identity for public viewer surfaces?
+The [Player Stack Projection amendment](drafts/SPEC-MATCH-SURFACE-PLAYER-STACK.md)
+contains the proposed player shape, MSP14–MSP19, tests, and open decisions.
+It is outside this approved contract and requires separate approval before
+implementation. MSP20 remains part of this contract in §6.2.
 
 ## 13. Open Questions / Future Work
 
@@ -458,8 +319,8 @@ replay exports can only project fields that the record has preserved.
 - Cartridge-specific scene projections beyond the universal decision surface.
 - SPEC-RECORDER amendment/implementation to persist the replay-safe player stack
   subset needed for static Match Surface exports.
-- Phase B implementation for §12 player stack projection.
-- Phase B implementation for optional `curation.agents` sidecar import.
+- Player stack projection, subject to approval of the separate §12 draft.
+- Optional `curation.agents` sidecar import, subject to the same draft approval.
 
 ## 14. References
 
@@ -469,3 +330,24 @@ replay exports can only project fields that the record has preserved.
 - [SPEC-RECORDER.md](SPEC-RECORDER.md)
 - [SPEC-REPLAY.md](SPEC-REPLAY.md)
 - `docs/planning/ROADMAP-MATCH-SURFACE.md`
+
+## Simultaneous projection
+
+The document adds `resolutions`, a list of canonical PHASE_RESOLVED payloads
+plus `state_delta` and `source_event` provenance. Simultaneous decision frames
+preserve additive `step_kind`, `decision_id` and `decision_status`. Links use
+phase_index and resolution decision_ids, including explicit skipped markers.
+
+A decision frame with step_kind="decision" represents collection against an
+unchanged snapshot, not action application or a no-op. It has no individual
+joint delta. Exactly one resolution entry carries each committed joint delta;
+interaction, usage and cost remain on the originating decision/failure facts.
+Missing resolution means unresolved collection, never an inferred transition.
+Existing sinks acquire no mandatory callback; any resolution callback is
+optional. Untagged events keep existing interpretation regardless of mechanic
+slug. See `SPEC-GAME-MECHANIC-SIMULTANEOUS` §8 for parity and accounting criteria.
+
+
+## Static teams and scoped results
+
+The additive [SPEC-TEAMS](SPEC-TEAMS.md) contract governs Game-owned fixed teams, `GameStatus.team_outcomes`, and canonical `metadata.match.team_outcomes`. Team results remain separate from scalar Player winners. Consumers must preserve the declared scope through failure, replay and presentation, and must not infer individual wins/losses or a draw from team-only results. Historical Records without this declaration retain their existing behavior.

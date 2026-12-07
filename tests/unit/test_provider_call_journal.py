@@ -56,7 +56,11 @@ def _usage():
     }
 
 
-def test_memory_journal_preserves_attempt_lifecycle():
+def test_memory_journal_preserves_attempt_lifecycle(monkeypatch):
+    from agentdeck.core import provider_call_journal as module
+
+    observed = iter([10.0, 11.0, 12.0])
+    monkeypatch.setattr(module.time, "time", lambda: next(observed))
     journal = MemoryProviderCallJournal()
 
     journal.begin_attempt(call_id="call-1", attempt_index=1, intent=_intent())
@@ -70,7 +74,13 @@ def test_memory_journal_preserves_attempt_lifecycle():
 
     assert journal.entries() == (
         {
-            "schema_version": "0.1",
+            "schema_version": "0.2",
+            "observed_times": {
+                "intent_committed": 10.0,
+                "dispatch_started": 11.0,
+                "response_committed": 12.0,
+            },
+            "timing_basis": "local_transition_before_durable_write_unix_seconds",
             "call_id": "call-1",
             "attempt_index": 1,
             "state": "response_committed",
@@ -146,7 +156,9 @@ def test_interrupted_execution_inspection_recovers_known_usage(tmp_path):
 
     assert custody["response_committed"] == 1
     assert custody["outcome_unknown"] == 0
-    assert custody["usage"] == {
+    usage = custody["usage"].copy()
+    assert not usage.pop("coverage")["cost"]["complete"]  # legacy fixture
+    assert usage == {
         "cost_usd": 0.001,
         "calls": 1,
         "tokens": 12,
@@ -170,6 +182,7 @@ def test_interrupted_execution_deduplicates_usage_already_in_record(tmp_path):
     (records / "match_1.json").write_text(
         json.dumps(
             {
+                "match_id": "match-1",
                 "events": [{"data": {"provider_call": _provider_call()}}],
                 "metadata": {
                     "match": {
@@ -188,3 +201,86 @@ def test_interrupted_execution_deduplicates_usage_already_in_record(tmp_path):
     assert custody["known_unincorporated_usage"]["calls"] == 0
     assert custody["usage"]["calls"] == 1
     assert custody["usage"]["cost_usd"] == 0.001
+
+
+@pytest.mark.parametrize("with_record", [False, True])
+def test_unknown_dispatch_preserves_subtotal_without_claiming_total(tmp_path, with_record):
+    journal = FilesystemProviderCallJournal(tmp_path / "provider_calls")
+    for call_id in ("recorded", "unrecorded", "unknown"):
+        journal.begin_attempt(call_id=call_id, attempt_index=1, intent=_intent())
+        journal.mark_dispatch_started(call_id=call_id, attempt_index=1, sdk_request=_request())
+        if call_id != "unknown":
+            journal.commit_response(
+                call_id=call_id,
+                attempt_index=1,
+                provider_call=_provider_call(call_id),
+                usage_info={**_usage(), "call_id": call_id},
+            )
+    if with_record:
+        records = tmp_path / "records"
+        records.mkdir()
+        (records / "match_1.json").write_text(
+            json.dumps(
+                {
+                    "events": [{"data": {"provider_call": _provider_call("recorded")}}],
+                    "metadata": {"match": {"cost": 0.001, "player_costs": {"Claude": 0.001}}},
+                    "api_usage_summary": {"total_calls": 1, "total_tokens": 12},
+                }
+            )
+        )
+    custody = inspect_provider_call_custody(tmp_path)
+    assert custody["outcome_unknown"] == 1
+    assert {key: value for key, value in custody["usage"].items() if key != "coverage"} == {
+        "cost_usd": None,
+        "known_cost_usd": 0.002,
+        "calls": 2,
+        "tokens": 24,
+        "by_player": {"Claude": 0.002},
+    }
+    assert custody["known_unincorporated_usage"]["calls"] == (1 if with_record else 2)
+
+
+def test_committed_response_with_unavailable_cost_does_not_become_zero(tmp_path):
+    journal = FilesystemProviderCallJournal(tmp_path / "provider_calls")
+    journal.begin_attempt(call_id="call-1", attempt_index=1, intent=_intent())
+    journal.mark_dispatch_started(call_id="call-1", attempt_index=1, sdk_request=_request())
+    journal.commit_response(
+        call_id="call-1",
+        attempt_index=1,
+        provider_call=_provider_call(),
+        usage_info={**_usage(), "cost": None},
+    )
+    custody = inspect_provider_call_custody(tmp_path)
+    assert custody["usage"]["cost_usd"] is None
+    assert custody["usage"]["known_cost_usd"] == 0.0
+    assert custody["usage"]["calls"] == 1
+
+
+def test_recovery_sums_completed_and_unavailable_record_costs(tmp_path):
+    records = tmp_path / "records"
+    records.mkdir()
+    for index, match in enumerate(
+        [
+            {"cost": 0.003, "player_costs": {"Claude": 0.003}},
+            {
+                "cost": None,
+                "cost_status": "unavailable",
+                "known_cost_usd": 0.00003645,
+                "player_costs": {"Claude": 0.00003645},
+            },
+        ]
+    ):
+        (records / f"match_{index}.json").write_text(
+            json.dumps(
+                {
+                    "metadata": {"match": match},
+                    "api_usage_summary": {"total_calls": 1, "total_tokens": 12},
+                }
+            )
+        )
+    usage = inspect_provider_call_custody(tmp_path)["usage"]
+    assert usage["cost_usd"] is None
+    assert usage["known_cost_usd"] == pytest.approx(0.00303645)
+    assert usage["by_player"]["Claude"] == pytest.approx(0.00303645)
+    assert usage["calls"] == 2
+    assert usage["tokens"] == 24

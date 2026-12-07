@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from agentdeck.core.event_bus import EventBus
 from agentdeck.core.event_factory import EventFactory
 from agentdeck.core.game_event_emitter import GameEventEmitter
@@ -96,6 +98,33 @@ def test_event_factory_turn_matches_canonical_gameplay_shape():
     assert event.data["interaction"]["retries"] == 0
     assert event.data["interaction"]["attempt_durations"] == [0.25]
     assert event.data["state_before"]["health"]["Bob"] == 20
+
+
+def test_event_factory_turn_preserves_custom_mechanic():
+    """Gameplay provenance comes from the effective mechanic, not the helper name."""
+    event = EventFactory("match-1").turn(
+        mechanic="simultaneous",
+        player="Alice",
+        action=ActionResult(action="CLAIM", raw_response="ACTION: CLAIM"),
+        state_before={"epoch": 1},
+        state_after={"epoch": 2},
+        turn_context=_turn_context(),
+    )
+
+    assert event.data["mechanic"] == "simultaneous"
+
+
+@pytest.mark.parametrize("mechanic", ["", "   ", None])
+def test_event_factory_turn_rejects_missing_mechanic(mechanic):
+    with pytest.raises(ValueError, match="mechanic must be a non-empty string"):
+        EventFactory("match-1").turn(
+            mechanic=mechanic,
+            player="Alice",
+            action=ActionResult(action="CLAIM", raw_response="ACTION: CLAIM"),
+            state_before={"epoch": 1},
+            state_after={"epoch": 2},
+            turn_context=_turn_context(),
+        )
 
 
 def test_event_factory_custom_injects_context_without_overwriting_explicit_payload():

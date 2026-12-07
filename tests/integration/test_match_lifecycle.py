@@ -53,8 +53,8 @@ def test_full_match_lifecycle(players, temp_record_dir, tracking_spectator):
     game = FixedDamageGame()
     config = AgentDeckConfig(run_dir=str(temp_record_dir), seed=42)
 
-    deck = AgentDeck(game=game, session=config, spectators=[tracking_spectator])
-    results = deck.play(players=players, matches=1)
+    with AgentDeck(game=game, session=config, spectators=[tracking_spectator]) as deck:
+        results = deck.play(players=players, matches=1)
 
     # Match completed
     assert len(results) == 1
@@ -124,8 +124,8 @@ def test_spectator_isolation(players, temp_record_dir):
     spec2 = MutatingSpectator("S2")
 
     config = AgentDeckConfig(run_dir=str(temp_record_dir), seed=42)
-    deck = AgentDeck(game=FixedDamageGame(), session=config, spectators=[spec1, spec2])
-    deck.play(players=players, matches=1)
+    with AgentDeck(game=FixedDamageGame(), session=config, spectators=[spec1, spec2]) as deck:
+        deck.play(players=players, matches=1)
 
     # Both received events
     assert spec1.match_start is not None
@@ -141,12 +141,12 @@ def test_deterministic_with_seed(players, temp_record_dir):
     Integration: Same seed produces identical outcomes (DT2).
     """
     config1 = AgentDeckConfig(run_dir=str(temp_record_dir / "r1"), seed=12345)
-    deck1 = AgentDeck(game=FixedDamageGame(), session=config1)
-    results1 = deck1.play(players=[MockPlayer(name="Alice"), MockPlayer(name="Bob")], matches=1)
+    with AgentDeck(game=FixedDamageGame(), session=config1) as deck1:
+        results1 = deck1.play(players=[MockPlayer(name="Alice"), MockPlayer(name="Bob")], matches=1)
 
     config2 = AgentDeckConfig(run_dir=str(temp_record_dir / "r2"), seed=12345)
-    deck2 = AgentDeck(game=FixedDamageGame(), session=config2)
-    results2 = deck2.play(players=[MockPlayer(name="Alice"), MockPlayer(name="Bob")], matches=1)
+    with AgentDeck(game=FixedDamageGame(), session=config2) as deck2:
+        results2 = deck2.play(players=[MockPlayer(name="Alice"), MockPlayer(name="Bob")], matches=1)
 
     # Identical outcomes
     assert results1[0].winner == results2[0].winner
@@ -173,8 +173,8 @@ def test_spectator_exception_isolation(players, temp_record_dir):
     healthy = HealthySpectator()
 
     config = AgentDeckConfig(run_dir=str(temp_record_dir), seed=42)
-    deck = AgentDeck(game=FixedDamageGame(), session=config, spectators=[crashing, healthy])
-    results = deck.play(players=players, matches=1)
+    with AgentDeck(game=FixedDamageGame(), session=config, spectators=[crashing, healthy]) as deck:
+        results = deck.play(players=players, matches=1)
 
     # Match completed despite crash
     assert len(results) == 1
@@ -189,8 +189,8 @@ def test_multi_match_session(players, temp_record_dir):
     Integration: Multiple matches in one session.
     """
     config = AgentDeckConfig(run_dir=str(temp_record_dir), seed=42)
-    deck = AgentDeck(game=FixedDamageGame(), session=config)
-    results = deck.play(players=players, matches=3)
+    with AgentDeck(game=FixedDamageGame(), session=config) as deck:
+        results = deck.play(players=players, matches=3)
 
     # All matches completed
     assert len(results) == 3
@@ -216,8 +216,8 @@ def test_parallel_match_recordings_include_gameplay_events(players, temp_record_
     so Recorder persists turn-level events (not only handshake/conclusion).
     """
     config = AgentDeckConfig(run_dir=str(temp_record_dir), seed=42, concurrency=4)
-    deck = AgentDeck(game=FixedDamageGame(), session=config)
-    results = deck.play(players=players, matches=4)
+    with AgentDeck(game=FixedDamageGame(), session=config) as deck:
+        results = deck.play(players=players, matches=4)
 
     assert len(results) == 4
 

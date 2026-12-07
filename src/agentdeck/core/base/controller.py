@@ -38,6 +38,9 @@ if TYPE_CHECKING:
     from .game import Game
 
 
+NATIVE_ACKNOWLEDGEMENT = "OK"
+
+
 class Controller(ABC):
     """
     Unified controller handling all player-game interaction phases (per SPEC-CONTROLLER v1.3.2 §4).
@@ -110,6 +113,17 @@ class Controller(ABC):
     # Handshake Phase (Default Implementation - Rarely Overridden)
     # -------------------------------------------------------------------------
 
+    def resolve_response_contract(self, phase, *, choices=()):
+        """Return a supported immutable phase contract, or None for custom protocols."""
+        from ..interaction import ResponseContract
+
+        if phase == "handshake" and all(
+            getattr(getattr(self, name), "__func__", None) is getattr(Controller, name)
+            for name in ("validate_handshake", "get_handshake_format_instructions")
+        ):
+            return ResponseContract("handshake")
+        return None
+
     def validate_handshake(
         self, response: str, *, context: Optional[HandshakeContext] = None
     ) -> HandshakeResult:
@@ -150,7 +164,7 @@ class Controller(ABC):
         raw = response.strip()
         normalized = raw.upper().rstrip("!.")
 
-        allowed = {"OK"}
+        allowed = {NATIVE_ACKNOWLEDGEMENT}
         accepted = normalized in allowed
 
         reason = None if accepted else f"Expected one of {sorted(allowed)}, got '{raw}'"
@@ -194,7 +208,7 @@ class Controller(ABC):
                {handshake_controller_format}. Gameplay instructions still come
                from get_format_instructions() via {controller_format}.
         """
-        return "Reply with exactly 'OK' and nothing else if you understand and are ready to begin."
+        return f"Reply with exactly '{NATIVE_ACKNOWLEDGEMENT}' and nothing else if you understand and are ready to begin."
 
     # -------------------------------------------------------------------------
     # Turn Phase (Abstract - Must Implement)

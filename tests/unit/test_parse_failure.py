@@ -761,9 +761,8 @@ def test_parse_failure_retry_once_exhausted():
         second_event = parse_failed_events[1]
         assert second_event["data"]["player"] == "Alice"
         assert second_event["data"]["turn_number"] == 1
-        # Policy outcome is still "retry" (it was the retry that failed)
-        # The fallback to ABORT happens after the event is emitted
-        assert second_event["data"]["policy_outcome"] == "retry"
+        # The exhausted retry budget applies ABORT_MATCH; record that actual outcome.
+        assert second_event["data"]["policy_outcome"] == "abort"
         assert (
             "attempt 2" in second_event["data"]["parse_result"]["error"].lower()
             or second_event["data"]["parse_result"]["metadata"].get("attempt") == 2

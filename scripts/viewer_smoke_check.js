@@ -36,7 +36,6 @@ RendererRegistry.register('FixedDamageGame', 'debug', CombatDebugRenderer);
 RendererRegistry.register('FixedDamageGame', 'retro_jrpg_scene', CombatRetroJrpgSceneRenderer);
 RendererRegistry.register('VariableDamageGame', 'debug', CombatDebugRenderer);
 RendererRegistry.register('VariableDamageGame', 'retro_jrpg_scene', CombatRetroJrpgSceneRenderer);
-RendererRegistry.register('ArchivistChoiceGame', 'debug', CombatDebugRenderer);
 
 const manifestPath = path.join(viewerRoot, 'matches/manifest.json');
 const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
@@ -138,26 +137,12 @@ function runDebugOnlySampleSmoke(entry, expectedGame) {
   };
 }
 
-const fixedSample = manifest.matches.find((entry) => entry.path === 'matches/fixed-damage-01-flashlite-ao-collapse-vs-flash-ao.json');
-const variableSample = manifest.matches.find((entry) => entry.path === 'matches/variable-damage-01-flashlite-rc-risk-vs-gpt5mini.json');
-const archivistSample = manifest.matches.find((entry) => entry.path === 'matches/archivist-choice-01-conservator-vs-cataloger.json');
-const studySamples = manifest.matches.filter((entry) => entry.path.startsWith('matches/study-'));
-
-if (!process.env.VIEWER_ROOT) {
-  assert(fixedSample, 'Expected bundled FixedDamage sample in manifest');
-  assert(variableSample, 'Expected bundled VariableDamage sample in manifest');
-  assert(archivistSample, 'Expected bundled ArchivistChoice sample in manifest');
-}
-assert(studySamples.length === 5, `Expected exactly 5 curated study samples, got ${studySamples.length}`);
-
-const results = [
-  ...(fixedSample ? [runSampleSmoke(fixedSample, 'FixedDamageGame')] : []),
-  ...(variableSample ? [runSampleSmoke(variableSample, 'VariableDamageGame')] : []),
-  ...(archivistSample ? [runDebugOnlySampleSmoke(archivistSample, 'ArchivistChoiceGame')] : []),
-  ...studySamples.map((entry) => {
-    const expectedGame = entry.path.includes('study-vd-') ? 'VariableDamageGame' : 'FixedDamageGame';
-    return runSampleSmoke(entry, expectedGame);
-  }),
-];
+const studySamples = manifest.matches;
+assert(studySamples.length === 5, `Expected exactly 5 curated Agentic Edge samples, got ${studySamples.length}`);
+assert(studySamples.every((entry) => entry.path.startsWith('matches/study-')), 'Only Agentic Edge samples are bundled');
+const results = studySamples.map((entry) => {
+  const expectedGame = entry.path.includes('study-vd-') ? 'VariableDamageGame' : 'FixedDamageGame';
+  return runSampleSmoke(entry, expectedGame);
+});
 
 console.log('viewer smoke-check OK', { viewerRoot, results });

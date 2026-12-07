@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=61.0", "wheel"]
+requires = ["setuptools>=77.0.3", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -12,13 +12,16 @@ authors = [
     {name = "Diego ZoracKy"}
 ]
 license = "MIT"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 classifiers = [
     "Intended Audience :: Science/Research",
     "Intended Audience :: Developers",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
     "Topic :: Games/Entertainment",
 ]
@@ -33,9 +36,15 @@ agentdeck = "agentdeck.cli:main"
 
 [project.optional-dependencies]
 dev = [
+    # Verify wheel/sdist documentation parity in clean build environments
+    "build>=1.2",
+    "wheel>=0.43",
+    "setuptools>=77.0.3",
     # Testing tools
     "pytest>=7.0",
     "pytest-cov>=4.0",
+    # Imported directly by offline transport acceptance tests.
+    "httpx>=0.28",
     # Code quality tools
     "black>=23.0",
     "pylint>=2.17",
@@ -44,6 +53,9 @@ dev = [
     "openai>=2.24.0",
     "anthropic>=0.84.0",
     "google-genai>=1.65.0",
+    "ollama>=0.6.3,<0.7",
+    "typesafe-sdk>=0.7,<0.8",
+    "httpx[socks]>=0.27",
 ]
 openai = [
     "openai>=2.24.0",
@@ -54,15 +66,28 @@ anthropic = [
 google = [
     "google-genai>=1.65.0",
 ]
+ollama = [
+    "ollama>=0.6.3,<0.7",
+    "httpx[socks]>=0.27",
+]
+typesafe = [
+    "typesafe-sdk>=0.7,<0.8",
+]
 providers = [
     "openai>=2.24.0",
     "anthropic>=0.84.0",
     "google-genai>=1.65.0",
+    "ollama>=0.6.3,<0.7",
+    "typesafe-sdk>=0.7,<0.8",
+    "httpx[socks]>=0.27",
 ]
 all = [
     "openai>=2.24.0",
     "anthropic>=0.84.0",
     "google-genai>=1.65.0",
+    "ollama>=0.6.3,<0.7",
+    "typesafe-sdk>=0.7,<0.8",
+    "httpx[socks]>=0.27",
     "pytest>=7.0",
     "pytest-cov>=4.0",
     "black>=23.0",
@@ -88,12 +113,16 @@ version = {attr = "agentdeck.__version__"}
 [tool.setuptools.package-data]
 agentdeck = [
     "py.typed",
-    "config/*.yaml"
+    "config/*.yaml",
+    "debug_viewer/*.js",
+    "debug_viewer/*.css",
+    "debug_viewer/assets/**/*",
+    "debug_viewer/assets/*"
 ]
 
 [tool.black]
 line-length = 100
-target-version = ['py310']
+target-version = ['py311']
 
 [tool.pylint.messages_control]
 max-line-length = 100
@@ -144,7 +173,7 @@ disable = [
 ]
 
 [tool.mypy]
-python_version = "3.10"
+python_version = "3.11"
 warn_return_any = false
 warn_unused_configs = true
 disallow_untyped_defs = false

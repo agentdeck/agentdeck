@@ -30,10 +30,12 @@ Example:
 
 from __future__ import annotations
 
+import copy
 from pathlib import Path
 from string import Formatter
-from types import MappingProxyType
 from typing import Any, Callable, Dict, Optional
+
+from .composition import code_identity, template_file, text_identity
 
 from .types import (
     LifecyclePhase,
@@ -87,10 +89,13 @@ class PromptBuilder:
 
     # Default templates per SPEC-PROMPT-BUILDER §4
     DEFAULT_HANDSHAKE = (
-        "You are playing {game_name}.\n\n"
+        "You are playing {game_name}.\n"
+        "Your participant name is {player_name}.\n\n"
         "{game_instructions}\n\n"
         "{player_instructions}\n\n"
+        "When gameplay begins, use this response format:\n"
         "{controller_format}\n\n"
+        "For this initial acknowledgement:\n"
         "{handshake_controller_format}"
     )
     DEFAULT_TURN = "{game_view}\n\n{controller_format}"
@@ -128,14 +133,104 @@ class PromptBuilder:
             )
         """
         # Load templates (from files if Path, otherwise use string directly)
-        self._handshake_template = self._load_template(handshake_template, self.DEFAULT_HANDSHAKE)
-        self._turn_template = self._load_template(turn_template, self.DEFAULT_TURN)
-        self._conclusion_template = self._load_template(
-            conclusion_template, self.DEFAULT_CONCLUSION, allow_none=True
+        self._template_sources: Dict[str, Dict[str, Any]] = {}
+        self._handshake_template = self._capture_template(
+            "handshake", handshake_template, self.DEFAULT_HANDSHAKE
         )
+        self._turn_template = self._capture_template("turn", turn_template, self.DEFAULT_TURN)
+        self._conclusion_template = self._capture_template(
+            "conclusion", conclusion_template, self.DEFAULT_CONCLUSION, allow_none=True
+        )
+
+        self.template_origins = {
+            "handshake": "default" if handshake_template is None else "custom",
+            "turn": "default" if turn_template is None else "custom",
+            "conclusion": (
+                "default"
+                if conclusion_template is _DEFAULT_TEMPLATE
+                else "disabled" if conclusion_template is None else "custom"
+            ),
+        }
 
         # Custom providers: Dict[str, Callable[[PromptContext], str]]
         self._providers: Dict[str, Callable[[PromptContext], str]] = {}
+
+    def _capture_template(self, phase, value, default, *, allow_none=False):
+        if isinstance(value, Path):
+            source = template_file(value)
+            self._template_sources[phase] = source
+            return source["loaded_text"]
+        self._template_sources[phase] = {
+            "kind": (
+                "disabled"
+                if value is None and allow_none
+                else (
+                    "builder_default" if value is None or value is _DEFAULT_TEMPLATE else "inline"
+                )
+            )
+        }
+        return self._load_template(value, default, allow_none=allow_none)
+
+    def describe_selection(self, phase, *, template_override=None, template_id_override=None):
+        """Describe selection without rendering or evaluating custom providers."""
+        providers = {name: code_identity(provider) for name, provider in self._providers.items()}
+        if hasattr(self, "_custom_compose_fn"):
+            return {
+                "kind": "dynamic_function",
+                "phase": phase.value,
+                "template_id": "custom_function",
+                "text": None,
+                "sha256": None,
+                "implementation": code_identity(self._custom_compose_fn),
+                "bindings": providers,
+                "coverage": "declared_source_only; closure_and_runtime_state_not_captured",
+            }
+        if (
+            phase == LifecyclePhase.CONCLUSION
+            and self._conclusion_template is None
+            and template_override is None
+        ):
+            return {
+                "kind": "disabled",
+                "phase": phase.value,
+                "template_id": "conclusion",
+                "text": None,
+                "sha256": None,
+                "origin": {"kind": "disabled"},
+                "bindings": providers,
+            }
+        if template_override is not None:
+            text, template_id = template_override, template_id_override or phase.value
+            origin = {
+                "kind": (
+                    "game_default"
+                    if template_id == "game_default_handshake"
+                    else "explicit_override"
+                )
+            }
+        else:
+            text, template_id = self._select_template(phase)
+            origin = copy.deepcopy(self._template_sources[phase.value])
+            if origin.get("kind") == "utf8_file" and origin["loaded_text"] != text:
+                # A caller replaced a loaded template. The old path no longer
+                # describes these bytes; do not relabel the replacement as file content.
+                origin = {"kind": "in_memory_override"}
+        return {
+            "kind": "template_with_bindings" if providers else "template",
+            "phase": phase.value,
+            "template_id": template_id,
+            "text": text,
+            "sha256": text_identity(text),
+            "origin": origin,
+            "bindings": providers,
+        }
+
+    def describe(self):
+        return {
+            "implementation": code_identity(self),
+            "phases": {phase.value: self.describe_selection(phase) for phase in LifecyclePhase},
+            "coverage": "native_templates_and_declared_bindings; not_all_custom_state",
+        }
 
     def _load_template(
         self,
@@ -168,6 +263,8 @@ class PromptBuilder:
         if isinstance(template, Path):
             # Load from file (UTF-8)
             return template.read_text(encoding="utf-8")
+        if not isinstance(template, str):
+            raise TypeError("Template must be a string, Path or None")
         return template
 
     @classmethod
@@ -311,6 +408,13 @@ class PromptBuilder:
             blocks_included = bundle.metadata["blocks_rendered"]
         """
         # Check for custom compose function (from from_function)
+        selection = self.describe_selection(
+            phase, template_override=template_override, template_id_override=template_id_override
+        )
+        selection["inputs"] = {
+            "controller_format": controller_format,
+            "handshake_controller_format": handshake_controller_format,
+        }
         if hasattr(self, "_custom_compose_fn"):
             ctx = self._build_context(
                 phase=phase,
@@ -325,6 +429,7 @@ class PromptBuilder:
                 text=text,
                 blocks=[],
                 metadata={
+                    "composition": selection,
                     "template_id": "custom_function",
                     "phase": phase.value,
                     "turn_number": ctx.turn_number,
@@ -333,11 +438,9 @@ class PromptBuilder:
             )
 
         # Select template based on phase (CD3)
-        if template_override is not None:
-            template = template_override
-            template_id = template_id_override or phase.value
-        else:
-            template, template_id = self._select_template(phase)
+        if selection["kind"] == "disabled":
+            raise ValueError("Conclusion template is disabled for PromptBuilder.")
+        template, template_id = selection["text"], selection["template_id"]
 
         # Build context for provider evaluation
         turn_number = turn_context.turn_number if turn_context else 0
@@ -386,6 +489,7 @@ class PromptBuilder:
 
         # Build metadata (MC1)
         metadata = {
+            "composition": selection,
             "template_id": template_id,
             "phase": phase.value,
             "turn_number": turn_number,
@@ -431,13 +535,10 @@ class PromptBuilder:
         """
         Build immutable PromptContext for provider evaluation (PS1).
 
-        Wraps extras in MappingProxyType to ensure true immutability - providers
-        cannot mutate ctx.extras after context construction.
+        PromptContext snapshots nested JSON extras and the turn metadata so
+        providers cannot change the executing turn during composition.
         """
         turn_number = turn_context.turn_number if turn_context else 0
-        # Wrap extras in MappingProxyType for true immutability (PS1)
-        # This prevents providers from doing ctx.extras[key] = value
-        immutable_extras = MappingProxyType(extras)
         return PromptContext(
             phase=phase,
             turn_number=turn_number,
@@ -445,7 +546,7 @@ class PromptBuilder:
             controller_format=controller_format,
             handshake_controller_format=handshake_controller_format,
             turn_context=turn_context,
-            extras=immutable_extras,  # type: ignore[arg-type]
+            extras=extras,
         )
 
     def _build_substitutions(self, ctx: PromptContext) -> tuple[Dict[str, str], Dict[str, str]]:
@@ -513,7 +614,7 @@ class PromptBuilder:
         placeholders: list[str] = []
 
         for _, field_name, _, _ in formatter.parse(template):
-            if field_name is not None and field_name not in placeholders:
+            if field_name is not None:
                 placeholders.append(field_name)
 
         return placeholders

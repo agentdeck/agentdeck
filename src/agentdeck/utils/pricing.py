@@ -1,10 +1,13 @@
 """Pricing utilities for LLM cost calculations."""
 
 import logging
+import math
 from pathlib import Path
-from typing import Dict, Optional, Tuple
+from typing import Any, Dict, Optional, Tuple
 
 import yaml
+
+from .rate_card import load_catalog
 
 # Cache the loaded pricing data
 _pricing_data: Optional[Dict] = None
@@ -39,8 +42,8 @@ def _validate_pricing_structure(data) -> None:
             )
 
         for model, model_data in models.items():
-            if model.startswith("_"):  # Skip special keys like _default
-                continue
+            if not isinstance(model, str):
+                raise ValueError(f"Invalid model name for {provider}: expected string")
 
             if not isinstance(model_data, dict):
                 raise ValueError(
@@ -49,16 +52,24 @@ def _validate_pricing_structure(data) -> None:
                 )
 
             required_keys = ["input_cost_per_million", "output_cost_per_million"]
-            for key in required_keys:
+            category_keys = [
+                k for k in model_data if k.endswith("_cost_per_million") and k not in required_keys
+            ]
+            for key in required_keys + category_keys:
                 if key not in model_data:
+                    if model.startswith("_"):
+                        continue  # Special keys do not require both tariff fields (V6).
                     raise ValueError(f"Missing '{key}' for {provider}/{model}")
 
                 value = model_data[key]
-                if not isinstance(value, (int, float)):
+                if isinstance(value, bool) or not isinstance(value, (int, float)):
                     raise ValueError(
                         f"Invalid {key} for {provider}/{model}: "
                         f"expected number, got {type(value).__name__} (value: {value})"
                     )
+
+                if not math.isfinite(value):
+                    raise ValueError(f"Non-finite cost for {provider}/{model}: {key}={value}")
 
                 if value < 0:
                     raise ValueError(f"Negative cost for {provider}/{model}: {key}={value}")
@@ -85,8 +96,7 @@ def load_pricing_data() -> Dict:
     pricing_file = current_dir / "config" / "pricing.yaml"
 
     if not pricing_file.exists():
-        # Return empty dict if file not found - costs will be zero
-        logging.warning(f"pricing.yaml not found at {pricing_file} - costs will be zero")
+        logging.warning(f"pricing.yaml not found at {pricing_file} - cost estimates unavailable")
         return {}
 
     try:
@@ -102,9 +112,55 @@ def load_pricing_data() -> Dict:
         # Validation failed - don't cache bad data
         logging.error(f"pricing.yaml validation failed: {e}")
         raise
+    except yaml.YAMLError as e:
+        logging.error(f"pricing.yaml parsing failed: {e}")
+        raise ValueError(f"pricing.yaml parsing failed: {e}") from e
     except Exception as e:
-        logging.error(f"Could not load pricing.yaml: {e} - costs will be zero")
+        logging.error(f"Could not load pricing.yaml: {e} - cost estimates unavailable")
         return {}
+
+
+def _estimate_cost(
+    provider: str,
+    model: str,
+    prompt_tokens: Optional[int],
+    completion_tokens: Optional[int],
+) -> Tuple[Optional[float], Dict[str, Any]]:
+    """Return an available base-rate estimate and its bounded tariff provenance.
+
+    Unlike the compatibility helpers, this path never converts missing rates or
+    usage to zero. A partial special-key tariff is valid catalog structure but
+    cannot establish an estimate without both applicable rates.
+    """
+    catalog = load_pricing_data()
+    models = catalog.get(provider, {}) if provider != "metadata" else {}
+    tariff_model = model if model in models else "_default"
+    tariff = models.get(tariff_model, {})
+    rates = (
+        tariff.get("input_cost_per_million"),
+        tariff.get("output_cost_per_million"),
+    )
+    basis: Dict[str, Any] = {"kind": "unavailable", "currency": "USD"}
+    if any(rate is None for rate in rates):
+        basis["reason"] = "missing_pricing"
+        logging.warning("Cost estimate unavailable: missing pricing for %s/%s", provider, model)
+        return None, basis
+    input_rate, output_rate = rates
+    basis.update(
+        rate_source="model" if tariff_model == model else "provider_default",
+        tariff_model=tariff_model,
+        input_cost_per_million=input_rate,
+        output_cost_per_million=output_rate,
+    )
+    if prompt_tokens is None or completion_tokens is None:
+        basis["reason"] = "missing_usage"
+        logging.warning("Cost estimate unavailable: missing usage for %s/%s", provider, model)
+        return None, basis
+    basis["kind"] = "base_rate_estimate"
+    return (
+        (prompt_tokens / 1_000_000) * input_rate + (completion_tokens / 1_000_000) * output_rate,
+        basis,
+    )
 
 
 def get_model_pricing(
@@ -198,18 +254,21 @@ def calculate_cost(provider: str, model: str, prompt_tokens: int, completion_tok
         Total cost in USD
 
     Note:
-        For backward compatibility, this function catches ValueError from get_model_pricing()
-        and returns $0.00, but logs an ERROR every time. This ensures researchers notice
+        For backward compatibility, this function catches missing-pricing ValueError from
+        get_model_pricing() and returns $0.00, but logs a warning every time. This ensures researchers notice
         configuration mistakes (typos in provider/model names).
 
         For stricter behavior, call get_model_pricing() directly with allow_missing=False.
     """
+    # Malformed pricing is a configuration failure, not missing model pricing.
+    # Validate outside the compatibility fallback for unknown provider/model IDs.
+    load_pricing_data()
     try:
         input_cost_per_million, output_cost_per_million = get_model_pricing(
             provider, model, allow_missing=False
         )
     except ValueError as e:
-        # PI3: Log warning (not error) per SPEC-LLM for missing pricing
+        # Legacy utility fallback is not authoritative execution cost (PI3).
         logging.warning(
             f"Cost calculation: {e}. Returning $0.00. "
             "Add pricing data or set allow_missing=True to suppress."
@@ -226,4 +285,5 @@ def reload_pricing():
     """Force reload of pricing data from file."""
     global _pricing_data
     _pricing_data = None
+    load_catalog.cache_clear()
     return load_pricing_data()

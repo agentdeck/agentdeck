@@ -206,7 +206,7 @@ complete imported RecordCorpus, Measure, Evidence, Finding, and report chain.
 The current reproducer also verifies the frozen checksum manifest and every
 source Record before adapting local copies to Recorder 2.0. This end-to-end path
 is the canonical acceptance case for the
-[Research Arc](../../docs/research-arc.md).
+[Research-axis redesign](../../docs/planning/archive/RESEARCH-AXIS-REDESIGN.md).
 
 See [`reproduction.md`](reproduction.md) for the exact historical environment,
 public artifact revisions, supported current inspection commands, and the

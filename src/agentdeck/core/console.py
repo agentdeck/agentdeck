@@ -14,6 +14,12 @@ from ..monitors.base import Monitor
 
 from .base import Game, Player, Spectator
 from .conversation import ConversationManager
+from .configuration import (
+    ConfigurationError,
+    execution_configuration,
+    ordering_conflict,
+    roster_diagnostics,
+)
 from .event_factory import EventFactory
 from .event_bus import EventBus
 from .game_event_emitter import GameEventEmitter
@@ -26,7 +32,10 @@ from .provider_call_journal import (
 )
 from .recorder import Recorder
 from .session import AgentDeckConfig, ConclusionPolicy, SessionContext
+from .secrets import credential_values, redact
+from ..utils.outcome import outcome_label, validate_team_outcomes
 from .types import (
+    ActionParseError,
     ActionResult,
     Event,
     EventType,
@@ -34,6 +43,8 @@ from .types import (
     HandshakeContext,
     MatchArtifact,
     PlayerResponseUnavailableError,
+    ParseFailurePolicy,
+    ProviderResponseProjectionError,
 )
 from .types import MatchContext as PlayerMatchContext
 from .types import (
@@ -140,6 +151,7 @@ class BatchContext:
     seed: Optional[int]
     started_at: float
     match_results: List[MatchResult] = field(default_factory=list)
+    seed_source: str = "unknown"
 
 
 @dataclass
@@ -159,6 +171,8 @@ class MatchExecutionContext:
     events: List[Event] = field(default_factory=list)
     handshake_completed: bool = False
     truncated_by_max_turns: bool = False
+    player_summaries: List[Dict[str, Any]] = field(default_factory=list)
+    infrastructure: Optional[MatchRuntime] = field(default=None, repr=False)
 
 
 @dataclass
@@ -172,8 +186,62 @@ class _ExecutionSnapshot:
     player_order: List[int]
     order_source: str
     first_player: Dict[str, Any]
-    cost_baseline: Dict[str, float]
+    cost_baseline: Dict[str, Dict[str, Any]]
     initial_state: Dict[str, Any] = field(default_factory=dict)
+    terminal_state: Optional[Dict[str, Any]] = None
+    terminal_winner: Optional[str] = None
+    terminal_team_outcomes: Dict[str, str] = field(default_factory=dict)
+
+
+def _status_team_outcomes(status: GameStatus, state: Dict[str, Any]) -> Dict[str, str]:
+    """Validate declared results against the Game's actual public formation."""
+    outcomes = validate_team_outcomes(
+        status.team_outcomes, winner=status.winner, is_over=status.is_over
+    )
+    if outcomes:
+        teams = state.get("teams")
+        if not isinstance(teams, list) or any(
+            not isinstance(team, dict)
+            or not isinstance(team.get("id"), str)
+            or not team["id"].strip()
+            for team in teams
+        ):
+            raise ValueError("team_outcomes requires canonical state['teams'] descriptions")
+        declared = [team["id"] for team in teams]
+        if len(declared) != len(set(declared)):
+            raise ValueError("Canonical state['teams'] contains duplicate team IDs")
+        unknown = set(outcomes) - set(declared)
+        if unknown:
+            raise ValueError(f"team_outcomes references undeclared team IDs: {sorted(unknown)}")
+    return outcomes
+
+
+def _recorded_execution_counts(events):
+    """Count decisions and numbered turns without mechanic-private state."""
+    decisions = [
+        e
+        for e in events
+        if getattr(e, "type", None) in (EventType.GAMEPLAY, EventType.GAMEPLAY.value)
+    ]
+    numbers = [e.data.get("turn_context", {}).get("turn_number") for e in decisions]
+    turns = (
+        len(set(numbers))
+        if all(isinstance(n, int) and not isinstance(n, bool) for n in numbers)
+        else None
+    )
+    return {"decision_count": len(decisions), "turns": turns}
+
+
+def _player_cost_snapshot(player: Player) -> Dict[str, Any]:
+    """Capture cumulative accounting without treating an unavailable total as zero."""
+    total = getattr(player, "total_cost", 0.0)
+    return {
+        "total_cost": total,
+        "known_total_cost": getattr(
+            player, "known_total_cost", total if total is not None else 0.0
+        ),
+        "unknown_cost_calls": getattr(player, "_unknown_cost_calls", None),
+    }
 
 
 def _entropy_seed() -> int:
@@ -183,11 +251,19 @@ def _entropy_seed() -> int:
     )  # pragma: no cover - fallback
 
 
-def _format_match_outcome(winner: Optional[str]) -> str:
+def _format_match_outcome(winner: Optional[str], metadata=None) -> str:
     """Format a match outcome string for conclusion events."""
     if winner is None:
-        return "Draw"
+        return outcome_label(winner, metadata)
     return f"{winner} won the match."
+
+
+def _capture_player_summaries(players: List[Player]) -> List[Dict[str, Any]]:
+    """Preserve the descriptors observed at Match start for every replay path."""
+    secrets = tuple(
+        value for player in players for value in getattr(player, "_credential_values", ())
+    )
+    return redact(copy.deepcopy([player.get_summary() for player in players]), secrets)
 
 
 def _resolve_concluding_players(
@@ -331,7 +407,7 @@ class _MatchWorker:
         self.batch_terminal_error: Optional[Exception] = None
         self.metric_baselines = {
             player.name: {
-                "total_cost": getattr(player, "total_cost", 0),
+                **_player_cost_snapshot(player),
                 "total_tokens": getattr(player, "total_tokens", 0),
                 "response_times": len(getattr(player, "response_times", [])),
             }
@@ -342,7 +418,7 @@ class _MatchWorker:
         """Preserve already observed Match facts before an exception escapes."""
         try:
             return self._run_match()
-        except Exception as exc:
+        except (Exception, KeyboardInterrupt) as exc:
             snapshot = self._execution_snapshot
             if snapshot is not None:
                 result = self.console._execution_error_result(snapshot, exc)
@@ -423,13 +499,25 @@ class _MatchWorker:
 
         infra_runtime = self._create_infrastructure_runtime(runtime)
 
-        temp_emitter = GameEventEmitter(self.event_bus, runtime.match_id)
+        setup_events = []
+        match_opened = False
+
+        def dispatch_game_event(event_type, **payload):
+            if match_opened:
+                infra_runtime.emit_event(event_type, **payload)
+            else:
+                setup_events.append((event_type, copy.deepcopy(payload)))
+
+        temp_emitter = GameEventEmitter(
+            self.event_bus, runtime.match_id, dispatch=dispatch_game_event
+        )
         temp_factory = EventFactory(runtime.match_id)
         self.game.bind_event_factory(temp_factory)
         self.game.bind_event_emitter(temp_emitter)
         try:
             # Complete provider-free setup before opening the canonical Match envelope.
             setup_rng = infra_runtime.fork_rng("setup")
+            assert setup_rng.seed is not None
             state = self.game.setup(player_names, seed=setup_rng.seed)
             if not isinstance(state, dict):
                 raise TypeError(
@@ -439,12 +527,19 @@ class _MatchWorker:
             state["_first_player_idx"] = 0
             self._execution_snapshot.initial_state = copy.deepcopy(state)
             infra_runtime.validate_state(state)
+            for player in ordered_players:
+                if hasattr(player, "controller") and hasattr(player.controller, "bind_game"):
+                    player.controller.bind_game(self.game)
 
+            runtime.player_summaries = _capture_player_summaries(ordered_players)
+            assert runtime.seed is not None
             self._dispatch_event(
                 EventType.MATCH_START,
                 events=runtime.events,
                 game=self.game,
+                execution_config=self.console._execution_configuration(),
                 players=ordered_players,
+                player_summaries=runtime.player_summaries,
                 match_id=runtime.match_id,
                 seed=runtime.seed,
                 player_names=player_names,
@@ -456,7 +551,26 @@ class _MatchWorker:
                     player_order=player_order,
                     first_player=first_player,
                 ),
+                execution_configuration=execution_configuration(
+                    game=self.game,
+                    players=ordered_players,
+                    config=self.console.config,
+                    seed=runtime.seed,
+                    seed_source=self.batch_ctx.seed_source,
+                    base_seed=self.batch_ctx.seed,
+                    match_index=self.match_index,
+                    player_order=player_order,
+                    player_order_source=player_order_source,
+                    preparation=self.console._prepared_configuration,
+                    producer=self.console._session_context._producer,
+                ),
+                **self.console._preparation_identity(),
             )
+
+            match_opened = True
+            for setup_event_type, setup_payload in setup_events:
+                infra_runtime.emit_event(setup_event_type, **setup_payload)
+            setup_events.clear()
 
             try:
                 state = self._run_handshake(ordered_players, runtime, infra_runtime, state)
@@ -561,6 +675,12 @@ class _MatchWorker:
                 self.batch_ctx,
             )
 
+            if infra_runtime.mechanic == "simultaneous" and not status.is_over and not truncated:
+                metadata["outcome"] = "incomplete"
+            team_outcomes = _status_team_outcomes(status, final_state)
+            if team_outcomes:
+                metadata["team_outcomes"] = team_outcomes
+
             match_result = MatchResult(
                 winner=status.winner,
                 final_state=copy.deepcopy(final_state),
@@ -569,15 +689,18 @@ class _MatchWorker:
                 metadata=metadata,
             )
 
+            if status.is_over:
+                self._execution_snapshot.terminal_state = copy.deepcopy(final_state)
+                self._execution_snapshot.terminal_winner = status.winner
+                self._execution_snapshot.terminal_team_outcomes = dict(team_outcomes)
+
             # Run conclusion and emit MATCH_END (normal completion)
             self._run_conclusion(ordered_players, match_result, runtime)
 
             # Recompute per-player API cost deltas after conclusions to include reflection spend
-            final_player_costs, final_total_match_cost = self.console._compute_cost_deltas(
-                ordered_players, cost_baseline
+            match_result.metadata.update(
+                self.console._compute_cost_metadata(ordered_players, cost_baseline)
             )
-            match_result.metadata["player_costs"] = final_player_costs
-            match_result.metadata["cost"] = final_total_match_cost
 
             self._dispatch_event(
                 EventType.MATCH_END,
@@ -650,11 +773,7 @@ class _MatchWorker:
             }
 
             # Compute per-player API costs up to point of abort
-            final_player_costs, final_total_match_cost = self.console._compute_cost_deltas(
-                ordered_players, cost_baseline
-            )
-            metadata["player_costs"] = final_player_costs
-            metadata["cost"] = final_total_match_cost
+            metadata.update(self.console._compute_cost_metadata(ordered_players, cost_baseline))
 
             # Create MatchResult with aborted metadata (PF4)
             match_result = MatchResult(
@@ -752,11 +871,7 @@ class _MatchWorker:
             }
 
             # Compute per-player API costs up to point of forfeit
-            final_player_costs, final_total_match_cost = self.console._compute_cost_deltas(
-                ordered_players, cost_baseline
-            )
-            metadata["player_costs"] = final_player_costs
-            metadata["cost"] = final_total_match_cost
+            metadata.update(self.console._compute_cost_metadata(ordered_players, cost_baseline))
 
             # Create MatchResult with forfeit metadata and winner
             match_result = MatchResult(
@@ -773,6 +888,7 @@ class _MatchWorker:
                 events=runtime.events,
                 result=match_result,
             )
+            match_result.events = list(runtime.events)
 
             # Clear context
             self.event_bus.clear_context("match_id", "phase_index")
@@ -820,7 +936,7 @@ class _MatchWorker:
         Mirrors Console._create_infrastructure_runtime but routes through the worker's
         isolated event bus so gameplay events remain sandboxed until replay.
         """
-        return MatchRuntime(
+        infrastructure = MatchRuntime(
             console=self,
             game=self.game,
             match_id=exec_ctx.match_id,
@@ -834,6 +950,8 @@ class _MatchWorker:
             previous_match_result=self.previous_match_result,
             events_list=exec_ctx.events,  # TL6: for replay parity
         )
+        exec_ctx.infrastructure = infrastructure
+        return infrastructure
 
     def _prepare_players(self, players: List[Player]) -> None:
         """Prepare players (isolated, mirrors Console._prepare_players fully)."""
@@ -864,6 +982,8 @@ class _MatchWorker:
         state = copy.deepcopy(game_state)
         player_names = [p.name for p in players]
         for player in players:
+            from .interaction import phase_protocol
+
             context = HandshakeContext(
                 match_id=runtime.match_id,
                 player_name=player.name,
@@ -872,6 +992,9 @@ class _MatchWorker:
                 seed=runtime.seed,
                 handshake_template_id="default",
                 metadata={
+                    "interaction_protocol": phase_protocol(
+                        self.game, player, "handshake", self.console.config
+                    ),
                     "game_instructions": getattr(self.game, "instructions", ""),
                     "allowed_actions": getattr(self.game, "allowed_actions", []),
                     "default_handshake_template": getattr(
@@ -879,12 +1002,14 @@ class _MatchWorker:
                     ),
                 },
             )
-            # Bind controller to game before handshake (GB1)
-            # This allows controller to provide game-specific format instructions with allowed_actions
-            if hasattr(player, "controller") and hasattr(player.controller, "bind_game"):
-                player.controller.bind_game(self.game)
+            if (context.metadata or {}).get("interaction_protocol") == "contract-v1":
+                from .interaction import require_native_lifecycle
 
+                require_native_lifecycle(player, "handshake")
             bundle = player.build_handshake_bundle(context)
+            from .interaction import check_handshake_bundle
+
+            interaction = check_handshake_bundle(bundle, context)
             prompt_blocks = [
                 {
                     "key": block.key,
@@ -893,7 +1018,9 @@ class _MatchWorker:
                 }
                 for block in bundle.blocks
             ]
-            controller_format = player.controller.get_handshake_format_instructions()
+            controller_format = (
+                (bundle.metadata.get("composition") or {}).get("inputs") or {}
+            ).get("handshake_controller_format")
 
             self._dispatch_event(
                 EventType.PLAYER_HANDSHAKE_START,
@@ -901,6 +1028,7 @@ class _MatchWorker:
                 player=player.name,
                 match_id=runtime.match_id,
                 prompt_text=bundle.text,
+                prompt_composition=copy.deepcopy(bundle.metadata.get("composition")),
                 prompt_blocks=prompt_blocks,
                 controller_format=controller_format,
             )
@@ -921,6 +1049,7 @@ class _MatchWorker:
                     },
                     controller_format=controller_format,
                     prompt_text=bundle.text,
+                    prompt_composition=copy.deepcopy(bundle.metadata.get("composition")),
                     prompt_blocks=prompt_blocks,
                     renderer_output=None,
                     usage_info=None,
@@ -937,7 +1066,11 @@ class _MatchWorker:
             response_text = response.response_text
             usage_info = response.usage_info
 
-            result = player.controller.validate_handshake(response_text, context=context)
+            result = (
+                interaction.contract.validate_handshake(response_text, context)
+                if interaction
+                else player.controller.validate_handshake(response_text, context=context)
+            )
             controller_metadata = result.metadata or {}
             normalized_response = result.normalized_response
             if normalized_response is None and result.accepted:
@@ -954,6 +1087,7 @@ class _MatchWorker:
                     controller_metadata=controller_metadata,
                     controller_format=controller_format,
                     prompt_text=bundle.text,
+                    prompt_composition=copy.deepcopy(bundle.metadata.get("composition")),
                     prompt_blocks=prompt_blocks,
                     renderer_output=None,
                     usage_info=usage_info,
@@ -970,33 +1104,32 @@ class _MatchWorker:
                 )
 
             try:
-                state = self.game.on_handshake_complete(state, player.name, result) or state
-            except Exception as exc:  # pragma: no cover - defensive
-                raise RuntimeError(
-                    f"{self.game.__class__.__name__}.on_handshake_complete() failed for player {player.name}"
-                ) from exc
+                updated_state = self.game.on_handshake_complete(state, player.name, result)
+                if updated_state is not None:
+                    state = updated_state
+                infra_runtime.initial_state = state
+            finally:
+                self._dispatch_event(
+                    EventType.PLAYER_HANDSHAKE_COMPLETE,
+                    events=runtime.events,
+                    player=player.name,
+                    accepted=True,
+                    normalized_response=normalized_response or "",
+                    response_text=response_text,
+                    controller_metadata=controller_metadata,
+                    controller_format=controller_format,
+                    prompt_text=bundle.text,
+                    prompt_composition=copy.deepcopy(bundle.metadata.get("composition")),
+                    prompt_blocks=prompt_blocks,
+                    renderer_output=None,
+                    usage_info=usage_info,
+                    provider_call=response.provider_call,
+                    retries=response.retries,
+                    retry_durations=response.retry_durations,
+                    attempt_durations=response.attempt_durations,
+                )
 
-            runtime.handshake_completed = True
-            infra_runtime.initial_state = state
-            self._dispatch_event(
-                EventType.PLAYER_HANDSHAKE_COMPLETE,
-                events=runtime.events,
-                player=player.name,
-                accepted=True,
-                normalized_response=normalized_response or "",
-                response_text=response_text,
-                controller_metadata=controller_metadata,
-                controller_format=controller_format,
-                prompt_text=bundle.text,
-                prompt_blocks=prompt_blocks,
-                renderer_output=None,
-                usage_info=usage_info,
-                provider_call=response.provider_call,
-                retries=response.retries,
-                retry_durations=response.retry_durations,
-                attempt_durations=response.attempt_durations,
-            )
-
+        runtime.handshake_completed = True
         return state
 
     def get_player_action(
@@ -1007,6 +1140,7 @@ class _MatchWorker:
         *,
         turn_context: TurnContext,
         extras: Optional[Dict[str, Any]] = None,
+        interaction=None,
     ) -> ActionResult:
         """
         Worker-scoped version of Console.get_player_action().
@@ -1016,8 +1150,19 @@ class _MatchWorker:
         """
         from .types import ActionParseError, MatchAbortedError, ParseFailurePolicy
 
+        if interaction is None:
+            from .interaction import resolve_turn_interaction
+
+            config = self.console.config
+            interaction = resolve_turn_interaction(game, player, player_view, turn_context, config)
+        decision_kwargs = {"interaction": interaction} if interaction is not None else {}
         try:
-            action_result = player.decide(player_view, turn_context=turn_context, extras=extras)
+            action_result = player.decide(
+                copy.deepcopy(player_view) if turn_context.decision_id else player_view,
+                turn_context=turn_context,
+                extras=extras,
+                **decision_kwargs,
+            )
         except ActionParseError as parse_error:
             # Handle parse failure via game policy (PF1-PF3)
             policy = self._handle_parse_failure(player, parse_error, turn_context)
@@ -1048,6 +1193,9 @@ class _MatchWorker:
                         "prompt_blocks": parse_error.parse_result.prompt_blocks,
                         "renderer_output": parse_error.parse_result.renderer_output,
                         "controller_format": parse_error.parse_result.controller_format,
+                        "prompt_composition": copy.deepcopy(
+                            parse_error.parse_result.prompt_composition
+                        ),
                         "controller_metadata": parse_error.parse_result.metadata,
                         "usage_info": parse_error.parse_result.usage_info,
                         "provider_call": parse_error.parse_result.provider_call,
@@ -1063,6 +1211,11 @@ class _MatchWorker:
                     metadata=sentinel_metadata,
                 )
             elif policy == ParseFailurePolicy.FORFEIT:
+                if getattr(game, "teams", ()):
+                    raise ValueError(
+                        "FORFEIT cannot declare an individual winner in a team Match; "
+                        "choose ABORT_MATCH, SKIP_TURN or RETRY_ONCE"
+                    )
                 # Failing player forfeits - opponent wins
                 # For 2-player games, winner is the other player
                 # For multiplayer (>2), use first opponent (game-specific logic may vary)
@@ -1070,6 +1223,11 @@ class _MatchWorker:
 
                 # Get all player names from worker's player list
                 all_players = [p.name for p in self.players]
+                if turn_context.decision_id and len(all_players) != 2:
+                    raise ValueError(
+                        "Simultaneous FORFEIT requires exactly two Players in the match; "
+                        f"received {len(all_players)}"
+                    )
                 opponents = [name for name in all_players if name != player.name]
                 winner = opponents[0] if opponents else None
 
@@ -1106,23 +1264,25 @@ class _MatchWorker:
                 # Retry: call player.decide() again with same inputs
                 try:
                     action_result = player.decide(
-                        player_view, turn_context=turn_context, extras=None
+                        copy.deepcopy(player_view) if turn_context.decision_id else player_view,
+                        turn_context=turn_context,
+                        extras=extras,
+                        **decision_kwargs,
                     )
                     # Retry succeeded - clear retry budget and return result
                     del self._retry_budget[retry_key]
-                    return action_result
                 except ActionParseError as retry_error:
                     # Retry failed - clear budget and fall back to ABORT_MATCH
                     del self._retry_budget[retry_key]
 
                     # PF1/PF2 compliance: Emit parse failure event for retry failure
                     # Even though we're forcing ABORT_MATCH, we must record the second parse failure
-                    retry_policy = self._handle_parse_failure(player, retry_error, turn_context)
-                    # Policy should be ABORT_MATCH (we force it), but respect hook decision
-                    if retry_policy != ParseFailurePolicy.ABORT_MATCH:
-                        # Game hook tried to override - log warning and force ABORT
-                        # (retry budget exhausted, no other option)
-                        pass  # TODO: Consider logging this edge case
+                    self._handle_parse_failure(
+                        player,
+                        retry_error,
+                        turn_context,
+                        forced_policy=ParseFailurePolicy.ABORT_MATCH,
+                    )
 
                     raise MatchAbortedError(
                         player_name=player.name,
@@ -1137,6 +1297,9 @@ class _MatchWorker:
             # type and message; lifecycle cleanup adds context without replacing them.
             raise
 
+        from .interaction import check_action_result
+
+        check_action_result(action_result, interaction)
         if not isinstance(action_result, ActionResult):
             raise TypeError(
                 f"Player {player.name}.decide() must return ActionResult, "
@@ -1155,6 +1318,8 @@ class _MatchWorker:
         error: "ActionParseError",
         turn_context: TurnContext,
         game: Optional[Game] = None,
+        *,
+        forced_policy: Optional["ParseFailurePolicy"] = None,
     ) -> "ParseFailurePolicy":
         """
         Handle parse failures on the worker event bus to preserve replay fidelity.
@@ -1171,7 +1336,14 @@ class _MatchWorker:
 
         parse_result = error.parse_result
         effective_game = game if game is not None else self.game
-        policy = effective_game.on_action_parse_failure(player.name, error, turn_context)
+        from .types import ParseFailurePolicy
+
+        policy = (
+            ParseFailurePolicy.ABORT_MATCH
+            if parse_result.metadata.get("contract_integrity_error")
+            else forced_policy
+            or effective_game.on_action_parse_failure(player.name, error, turn_context)
+        )
 
         self._dispatch_event(
             EventType.PLAYER_ACTION_PARSE_FAILED,
@@ -1190,6 +1362,7 @@ class _MatchWorker:
             raw_response=parse_result.raw_response,
             policy_outcome=policy.value,
             prompt_text=parse_result.prompt_text,
+            prompt_composition=copy.deepcopy(parse_result.prompt_composition),
             prompt_blocks=parse_result.prompt_blocks,
             response_text=parse_result.raw_response,
             renderer_output=parse_result.renderer_output,
@@ -1200,6 +1373,11 @@ class _MatchWorker:
             retries=parse_result.retries,
             retry_durations=parse_result.retry_durations,
             attempt_durations=parse_result.attempt_durations,
+            **(
+                {"decision_id": turn_context.decision_id, "phase_index": turn_context.phase_index}
+                if turn_context.decision_id is not None
+                else {}
+            ),
         )
 
         if self.logger:
@@ -1260,10 +1438,7 @@ class _MatchWorker:
 
     def _safe_status(self, state: Any) -> GameStatus:
         """Get game status (isolated)."""
-        try:
-            return self.game.status(state)
-        except Exception as exc:
-            raise RuntimeError(f"{self.game.__class__.__name__}.status() failed") from exc
+        return self.game.status(state)
 
     def _run_conclusion(
         self, players: List[Player], result: MatchResult, runtime: MatchExecutionContext
@@ -1285,12 +1460,8 @@ class _MatchWorker:
         if not concluding_players:
             return
 
-        try:
+        if self.game.status(result.final_state).is_over:
             concluding_player = self.game.requires_conclusion(result.final_state)
-        except Exception as exc:  # pragma: no cover - defensive
-            raise RuntimeError(
-                f"{self.game.__class__.__name__}.requires_conclusion() failed"
-            ) from exc
 
         concluding_names = {p.name for p in concluding_players}
         if concluding_player and concluding_player not in concluding_names:
@@ -1301,7 +1472,7 @@ class _MatchWorker:
                 )
             concluding_player = None
 
-        outcome_text = _format_match_outcome(result.winner)
+        outcome_text = _format_match_outcome(result.winner, result.metadata)
 
         if concluding_player:
             target = next((p for p in concluding_players if p.name == concluding_player), None)
@@ -1314,14 +1485,9 @@ class _MatchWorker:
             match_ctx.conclusion_prompt = prompt
             conclusion_reflection = target.conclude(result, match_context=match_ctx)
             parsed = self.game.parse_conclusion(concluding_player, conclusion_reflection)
-            try:
-                result.final_state = self.game.on_conclusion_received(
-                    result.final_state, concluding_player, parsed
-                )
-            except Exception as exc:  # pragma: no cover - defensive
-                raise RuntimeError(
-                    f"{self.game.__class__.__name__}.on_conclusion_received() failed"
-                ) from exc
+            result.final_state = self.game.on_conclusion_received(
+                result.final_state, concluding_player, parsed
+            )
 
         for player in concluding_players:
             if player.name == concluding_player:
@@ -1349,6 +1515,7 @@ class _MatchWorker:
                 controller_metadata=controller_metadata,
                 usage_info=prompt_payload.get("usage_info"),
                 provider_call=prompt_payload.get("provider_call"),
+                prompt_composition=copy.deepcopy(prompt_payload.get("prompt_composition")),
             )
 
     def _dispatch_event(
@@ -1361,6 +1528,15 @@ class _MatchWorker:
         1. Emit to spectators via event_bus.emit()
         2. Capture Event snapshot for runtime.events list
         """
+        # Redact known credentials only in observation copies, never in live
+        # Player/Game objects or the actual response-source input.
+        secrets = tuple(
+            secret
+            for player in self.players
+            for secret in getattr(player, "_credential_values", ())
+        )
+        payload = redact(payload, secrets)
+
         # Selectively deepcopy payload, excluding objects that may contain unpicklable elements
         event_payload: Dict[str, Any] = {}
         for key, value in payload.items():
@@ -1377,8 +1553,13 @@ class _MatchWorker:
             else:
                 event_payload[key] = copy.deepcopy(value)
 
-        # Emit to spectators on isolated bus
-        emitted_event = self.event_bus.emit(event_type, **event_payload)
+        # Capture the exact envelope before any callback can interrupt delivery.
+        emitted_event = self.event_bus._make_event(event_type, **event_payload)
+        if events is not None:
+            events.append(self._make_event_snapshot(emitted_event))
+        event_context = dict(emitted_event.context or {})
+        self.replay_events.append((event_type, event_payload, event_context))
+        self.event_bus._emit_event(emitted_event)
 
         if event_type == EventType.GAMEPLAY:
             turn_context = event_payload.get("turn_context") or {}
@@ -1399,27 +1580,10 @@ class _MatchWorker:
                 },
             )
 
-        # Capture replay-ready event with the original emission context (including timestamps).
-        event_context = dict(emitted_event.context or {})
-        self.replay_events.append((event_type, event_payload, event_context))
-
-        # Capture snapshot for runtime.events list (with sanitized data for recording)
-        if events is not None:
-            snapshot = self._make_event_snapshot(event_type, payload)
-            events.append(snapshot)
-
-    def _make_event_snapshot(self, event_type: EventType, payload: Dict[str, Any]) -> Event:
-        """
-        Create Event snapshot for runtime.events list.
-
-        Mirrors Console._make_event_snapshot, capturing current event bus context.
-        """
-        context: Dict[str, Any] = {
-            **self.event_bus._base_context,
-            "session_id": self.console.session_state.session_id,
-            "timestamp": time.time(),
-            "monotonic_time": time.monotonic(),
-        }
+    def _make_event_snapshot(self, emitted_event: Event) -> Event:
+        """Snapshot the emitted facts without generating a second clock."""
+        context = copy.deepcopy(emitted_event.context)
+        payload = emitted_event.data
 
         # Selectively deepcopy payload for snapshot, converting player/game objects to names
         snapshot_data: Dict[str, Any] = {}
@@ -1438,9 +1602,11 @@ class _MatchWorker:
                 snapshot_data[key] = copy.deepcopy(value)
 
         return Event(
-            type=event_type.value if isinstance(event_type, EventType) else event_type,
+            type=emitted_event.type,
             data=snapshot_data,
             context=context,
+            timestamp=emitted_event.timestamp,
+            duration=emitted_event.duration,
         )
 
 
@@ -1486,6 +1652,13 @@ class Console:
             session = SessionContext.create(base_config)
             session.ensure_directories()
 
+        self._session_seed_source = (
+            "console_seed"
+            if seed is not None
+            else "session_seed" if session.seed is not None else "generated_session_seed"
+        )
+        self._prepared_configuration: Optional[Dict[str, Any]] = None
+        self._session_context = session
         resolved_seed = seed
         if resolved_seed is None:
             resolved_seed = session.seed if session.seed is not None else _entropy_seed()
@@ -1523,10 +1696,11 @@ class Console:
 
             self._base_spectators: List[Spectator] = [MatchReporter()]
         else:
-            self._base_spectators: List[Spectator] = spectators
+            self._base_spectators = spectators
         self._temp_spectators: List[Spectator] = []
         self._session_started = False
         self._session_closed = False
+        self._total_matches = 0
         self._current_batch_id: Optional[str] = None
         self._current_match_id: Optional[str] = None
         self._current_phase_index: Optional[int] = None
@@ -1540,6 +1714,8 @@ class Console:
         self._rng = RandomGenerator(self.session_state.seed)
         self.game: Optional[Game] = None
         self.players: List[Player] = []
+        self._execution_snapshot: Optional[_ExecutionSnapshot] = None
+        self._retry_budget: Dict[str, bool] = {}
 
         # Subscribe recorder and base spectators to match EventBus
         if self.recorder is not None:
@@ -1560,6 +1736,11 @@ class Console:
         self._emit_session_start()
 
     @property
+    def total_matches(self) -> int:
+        """Number of finalized Matches, including outcomes in a failed batch."""
+        return self._total_matches
+
+    @property
     def spectators(self) -> List[Spectator]:
         """Return the session-scoped spectator set (copy)."""
         return list(self._base_spectators)
@@ -1567,6 +1748,47 @@ class Console:
     # ------------------------------------------------------------------ #
     # Public API                                                         #
     # ------------------------------------------------------------------ #
+
+    def run_checkpointed(
+        self,
+        game: Game,
+        players: List[Player],
+        *,
+        checkpoint,
+        resume: bool = False,
+        seed: Optional[int] = None,
+    ) -> MatchResult:
+        """Execute or resume one supported Match with durable safe boundaries."""
+        from .checkpoint import CheckpointError, _CheckpointSession
+
+        if self._session_closed:
+            raise RuntimeError("Console session already closed")
+        if getattr(self, "_checkpoint_session", None) is not None or self._current_batch_id:
+            raise CheckpointError("Console already has an active execution")
+        with _CheckpointSession(
+            self, game, players, checkpoint=checkpoint, resume=resume, seed=seed
+        ) as checkpoint_session:
+            self._checkpoint_session = checkpoint_session
+            try:
+                results = self.run(
+                    game,
+                    players,
+                    matches=1,
+                    seed=checkpoint_session.seed,
+                    batch_id=checkpoint_session.batch_id,
+                )
+                assert self.recorder is not None  # Checked by _CheckpointSession composition.
+                health = self.recorder.delivery_health(results, checkpoint_session.batch_id)
+                if health.get("status") != "complete":
+                    # Finalization may already have consumed provider responses. Keep
+                    # the terminal guard instead of advertising a successful checkpoint.
+                    raise CheckpointError("Checkpoint recording delivery is incomplete")
+                result = results[0]
+                result.metadata["recording_health"] = health
+                checkpoint_session.complete(result)
+                return result
+            finally:
+                self._checkpoint_session = None
 
     def run(
         self,
@@ -1577,6 +1799,7 @@ class Console:
         seed: Optional[int] = None,
         spectators: Optional[List[Spectator]] = None,
         batch_id: Optional[str] = None,
+        _seed_source: Optional[str] = None,
     ) -> List[MatchResult]:
         """Execute a batch of matches and return MatchResult instances."""
         if self._session_closed:
@@ -1588,17 +1811,36 @@ class Console:
 
         self._validate_execution_components(game, players)
 
+        diagnostics = roster_diagnostics(self.config, [p.name for p in players])
+        if diagnostics:
+            raise ConfigurationError(diagnostics)
         batch_id = batch_id or self._next_batch_id()
         base_seed = seed if seed is not None else self.session_state.seed
-        batch_ctx = BatchContext(batch_id=batch_id, seed=base_seed, started_at=time.time())
+        batch_ctx = BatchContext(
+            batch_id=batch_id,
+            seed=base_seed,
+            started_at=time.time(),
+            seed_source=_seed_source
+            or ("play_seed" if seed is not None else self._session_seed_source),
+        )
+
+        # This operational write must not be swallowed as a spectator exception.
+        self._session_context._record_batch(batch_id)
 
         # LI1 & LI4: Attach temporary spectators for this run and inject logger
         temp_spectators = spectators or []
-        for spectator in temp_spectators:
-            if getattr(spectator, "logger", None) is None:
-                spectator.logger = self.logger
-            self.event_bus.subscribe(spectator)
-            self._temp_spectators.append(spectator)
+        previous_temp_count = len(self._temp_spectators)
+        try:
+            for spectator in temp_spectators:
+                if getattr(spectator, "logger", None) is None:
+                    spectator.logger = self.logger
+                self.event_bus.subscribe(spectator)
+                self._temp_spectators.append(spectator)
+        except (Exception, KeyboardInterrupt):
+            for spectator in self._temp_spectators[previous_temp_count:]:
+                self.event_bus.unsubscribe(spectator)
+            del self._temp_spectators[previous_temp_count:]
+            raise
 
         self._current_batch_id = batch_id
         self.event_bus.update_context(batch_id=batch_id)
@@ -1610,6 +1852,7 @@ class Console:
             players=players,  # Pass player objects (Recorder expects this, not names)
             matches=matches,  # Use 'matches' keyword per Recorder signature
             fairness_policy=self._build_fairness_policy_metadata(),
+            **self._preparation_identity(),
         )
 
         # Track all match seeds for BATCH_END (T3/R3)
@@ -1621,6 +1864,8 @@ class Console:
             # concurrency > 1: Use parallel path UNLESS game uses previous_match_result
 
             if self.session_state.config.concurrency == 1:
+                for player in players:
+                    player.controller.bind_game(game)
                 # Legacy path: Direct play_match calls (no deep-copy isolation)
                 batch_start_time = time.time()
                 match_durations = []
@@ -1720,7 +1965,9 @@ class Console:
                 # Check if game OVERRIDES get_player_order (not just inherits default)
                 # Base Game class defines get_player_order() returning None, so we check
                 # if the game's class actually implements it (not inherited from base)
-                game_overrides_player_order = "get_player_order" in type(game).__dict__
+                game_overrides_player_order = (
+                    type(game).get_player_order is not Game.get_player_order
+                )
 
                 if game_overrides_player_order:
                     # PO1: Fallback to sequential with warning (not debug)
@@ -1746,7 +1993,7 @@ class Console:
                         base_seed=base_seed,
                         matches=matches,
                     )
-        except Exception as exc:
+        except (Exception, KeyboardInterrupt) as exc:
             # Ensure seeds_used reflects any completed matches before failure
             seeds_used = [result.seed for result in batch_ctx.match_results]
             # BATCH_END with T3-required metadata even on failure
@@ -1773,6 +2020,7 @@ class Console:
                 seeds_used=seeds_used,  # T3: seed list for deterministic reconstruction
             )
         finally:
+            self._prepared_configuration = None
             self.event_bus.clear_context("batch_id")
             self._current_batch_id = None
             for spectator in self._temp_spectators:
@@ -1780,6 +2028,11 @@ class Console:
             self._temp_spectators.clear()
 
         return list(batch_ctx.match_results)
+
+    def _preparation_identity(self) -> dict:
+        if self._prepared_configuration is None:
+            return {}
+        return {key: self._prepared_configuration[key] for key in ("plan_sha256", "run_name")}
 
     def _run_sequential(
         self,
@@ -1847,17 +2100,19 @@ class Console:
             # Execute match and preserve any partial facts before propagating failure.
             try:
                 artifact = worker.run()
-            except Exception:
+            except (Exception, KeyboardInterrupt):
                 if worker.error_artifact is not None:
                     self._replay_events(worker.error_artifact.replay_events)
                 self._sync_player_metrics(players, worker.players, worker.metric_baselines)
                 raise
 
             # Replay events to main event bus (preserves spectator ordering)
-            self._replay_events(artifact.replay_events)
+            try:
+                self._replay_events(artifact.replay_events)
+            finally:
+                self._sync_player_metrics(players, worker.players, worker.metric_baselines)
 
             # A terminal policy error is persisted but is not a completed slot.
-            self._sync_player_metrics(players, worker.players, worker.metric_baselines)
             if worker.batch_terminal_error is not None:
                 raise worker.batch_terminal_error
 
@@ -1983,111 +2238,146 @@ class Console:
         completed_count = 0
         failed_count = 0
         match_durations = []
-        failure_exc: Optional[Exception] = None
+        failure_exc: Optional[BaseException] = None
 
         with ThreadPoolExecutor(max_workers=concurrency) as executor:
             # Submit all workers
             future_to_worker = {executor.submit(worker.run): worker for worker in workers}
 
-            # Collect results as they complete
-            for future in as_completed(future_to_worker):
-                worker = future_to_worker[future]
+            try:
+                # Collect results as they complete
+                for future in as_completed(future_to_worker):
+                    worker = future_to_worker[future]
 
-                if future.cancelled():
-                    continue
-                try:
-                    artifact = future.result()
-                    artifacts[artifact.match_index] = (artifact, worker)
-                    if worker.batch_terminal_error is not None:
-                        raise worker.batch_terminal_error
+                    if future.cancelled():
+                        continue
+                    try:
+                        artifact = future.result()
+                        artifacts[artifact.match_index] = (artifact, worker)
+                        if worker.batch_terminal_error is not None:
+                            raise worker.batch_terminal_error
 
-                    # Track metrics
-                    duration = artifact.result.metadata.get("duration", 0)
-                    match_durations.append(duration)
-                    completed_count += 1
+                        # Track metrics
+                        duration = artifact.result.metadata.get("duration", 0)
+                        match_durations.append(duration)
+                        completed_count += 1
 
-                    # Emit CONSOLE_WORKER_COMPLETE - SPEC-MONITOR v1.0.0 §6.2 EM5
-                    self._emit_console_event(
-                        EventType.CONSOLE_WORKER_COMPLETE,
-                        {
-                            "worker_id": worker.match_index,
-                            "match_index": worker.match_index,
-                            "duration": duration,
-                            "winner": artifact.result.winner,
-                            "turns": artifact.result.metadata.get("turns", 0),
-                            "completed_at": time.time(),
-                        },
-                    )
+                        # Emit CONSOLE_WORKER_COMPLETE - SPEC-MONITOR v1.0.0 §6.2 EM5
+                        self._emit_console_event(
+                            EventType.CONSOLE_WORKER_COMPLETE,
+                            {
+                                "worker_id": worker.match_index,
+                                "match_index": worker.match_index,
+                                "duration": duration,
+                                "winner": artifact.result.winner,
+                                "turns": artifact.result.metadata.get("turns", 0),
+                                "completed_at": time.time(),
+                                **{
+                                    key: copy.deepcopy(artifact.result.metadata[key])
+                                    for key in (
+                                        "outcome",
+                                        "team_outcomes",
+                                        "decision_count",
+                                        "resolved_phase_count",
+                                    )
+                                    if key in artifact.result.metadata
+                                },
+                            },
+                        )
 
-                    # Calculate actual in_progress: min(concurrency, remaining matches)
-                    remaining = matches - completed_count - failed_count
-                    in_progress = min(concurrency, remaining)
+                        # Calculate actual in_progress: min(concurrency, remaining matches)
+                        remaining = matches - completed_count - failed_count
+                        in_progress = min(concurrency, remaining)
 
-                    # Emit CONSOLE_BATCH_PROGRESS - SPEC-MONITOR v1.0.0 §6.2 EM6
-                    elapsed = time.time() - batch_start_time
-                    avg_duration = (
-                        sum(match_durations) / len(match_durations) if match_durations else 0
-                    )
-                    eta = avg_duration * remaining if avg_duration > 0 and remaining > 0 else None
+                        # Emit CONSOLE_BATCH_PROGRESS - SPEC-MONITOR v1.0.0 §6.2 EM6
+                        elapsed = time.time() - batch_start_time
+                        avg_duration = (
+                            sum(match_durations) / len(match_durations) if match_durations else 0
+                        )
+                        eta = (
+                            avg_duration * remaining if avg_duration > 0 and remaining > 0 else None
+                        )
 
-                    self._emit_console_event(
-                        EventType.CONSOLE_BATCH_PROGRESS,
-                        {
-                            "batch_id": batch_ctx.batch_id,
-                            "completed": completed_count,
-                            "total": matches,
-                            "in_progress": in_progress,
-                            "failed": failed_count,
-                            "elapsed_time": elapsed,
-                            "estimated_remaining": eta,
-                        },
-                    )
+                        self._emit_console_event(
+                            EventType.CONSOLE_BATCH_PROGRESS,
+                            {
+                                "batch_id": batch_ctx.batch_id,
+                                "completed": completed_count,
+                                "total": matches,
+                                "in_progress": in_progress,
+                                "failed": failed_count,
+                                "elapsed_time": elapsed,
+                                "estimated_remaining": eta,
+                            },
+                        )
 
-                except Exception as exc:
-                    # Worker failed
-                    failed_count += 1
-                    if failure_exc is None:
-                        failure_exc = exc
-                    if worker.error_artifact is not None:
-                        artifacts[worker.match_index] = (worker.error_artifact, worker)
+                    except (Exception, KeyboardInterrupt) as exc:
+                        # Worker failed
+                        failed_count += 1
+                        if failure_exc is None:
+                            failure_exc = exc
+                        if worker.error_artifact is not None:
+                            artifacts[worker.match_index] = (worker.error_artifact, worker)
 
-                    # Emit CONSOLE_WORKER_FAILED - SPEC-MONITOR v1.0.0 §6.2 EM5
-                    self._emit_console_event(
-                        EventType.CONSOLE_WORKER_FAILED,
-                        {
-                            "worker_id": worker.match_index,
-                            "match_index": worker.match_index,
-                            "error_type": type(exc).__name__,
-                            "error_message": str(exc),
-                            "failed_at": time.time(),
-                        },
-                    )
+                        # Emit CONSOLE_WORKER_FAILED - SPEC-MONITOR v1.0.0 §6.2 EM5
+                        self._emit_console_event(
+                            EventType.CONSOLE_WORKER_FAILED,
+                            {
+                                "worker_id": worker.match_index,
+                                "match_index": worker.match_index,
+                                "error_type": type(exc).__name__,
+                                "error_message": str(exc),
+                                "failed_at": time.time(),
+                            },
+                        )
 
-                    # Best-effort cancellation of remaining work (SPEC-PARALLEL FP1)
-                    for pending_future in future_to_worker:
-                        if pending_future is future:
-                            continue
-                        pending_future.cancel()
-                    # Do not stop collecting: running workers may already have
-                    # paid responses or terminal facts that must become Records.
+                        # Best-effort cancellation of remaining work (SPEC-PARALLEL FP1)
+                        for pending_future in future_to_worker:
+                            if pending_future is future:
+                                continue
+                            pending_future.cancel()
+                        # Do not stop collecting: running workers may already have
+                        # paid responses or terminal facts that must become Records.
+            except KeyboardInterrupt as exc:
+                failure_exc = failure_exc or exc
+                for pending_future in future_to_worker:
+                    pending_future.cancel()
+
+        # Executor shutdown has drained started workers. If collection itself was
+        # interrupted, recover each observed artifact before propagating; no new
+        # execution or guessed outcome is introduced here.
+        for future, worker in future_to_worker.items():
+            if future.cancelled() or artifacts[worker.match_index] is not None:
+                continue
+            try:
+                artifact = future.result()
+                artifacts[worker.match_index] = (artifact, worker)
+            except (Exception, KeyboardInterrupt) as exc:
+                failure_exc = failure_exc or exc
+                if worker.error_artifact is not None:
+                    artifacts[worker.match_index] = (worker.error_artifact, worker)
 
         # Replay events in match_index order (preserves spectator observation semantics)
         seeds_used: List[Optional[int]] = []
-        for item in artifacts:
-            if item is None:
-                continue
-            artifact, worker = item
+        try:
+            with self.event_bus.defer_interrupts():
+                for item in artifacts:
+                    if item is None:
+                        continue
+                    artifact, worker = item
 
-            self._replay_events(artifact.replay_events)
-            if (
-                artifact.result.metadata.get("outcome") != "execution_error"
-                and worker.batch_terminal_error is None
-            ):
-                batch_ctx.match_results.append(artifact.result)
-                seeds_used.append(artifact.result.seed)
+                    self._replay_events(artifact.replay_events)
+                    if (
+                        artifact.result.metadata.get("outcome") != "execution_error"
+                        and worker.batch_terminal_error is None
+                    ):
+                        batch_ctx.match_results.append(artifact.result)
+                        seeds_used.append(artifact.result.seed)
 
-            # Sync clone metrics back to original players
-            self._sync_player_metrics(players, worker.players, worker.metric_baselines)
+                    # Sync clone metrics back to original players
+                    self._sync_player_metrics(players, worker.players, worker.metric_baselines)
+        except KeyboardInterrupt as interrupted:
+            failure_exc = failure_exc or interrupted
 
         if failure_exc is not None:
             raise failure_exc
@@ -2132,25 +2422,32 @@ class Console:
         # Save current main bus context
         saved_context = dict(self.event_bus._base_context)
 
-        try:
-            for event_type, payload, context in replay_events:
-                # Temporarily restore worker's context (match_id, phase_index, etc.)
+        with self.event_bus.defer_interrupts():
+            try:
+                for event_type, payload, context in replay_events:
+                    # Temporarily restore worker's context (match_id, phase_index, etc.)
+                    self.event_bus._base_context.clear()
+                    # Preserve worker emission timestamps for faithful observability artifacts.
+                    self.event_bus._base_context.update(dict(context))
+
+                    # Emit with original payload (spectators get Player/Game objects, not names)
+                    self.event_bus.emit(event_type, **payload)
+                    if event_type in (EventType.MATCH_END, EventType.MATCH_END.value):
+                        self._total_matches += 1
+
+            finally:
+                # Always restore main bus context
                 self.event_bus._base_context.clear()
-                # Preserve worker emission timestamps for faithful observability artifacts.
-                self.event_bus._base_context.update(dict(context))
-
-                # Emit with original payload (spectators get Player/Game objects, not names)
-                self.event_bus.emit(event_type, **payload)
-
-        finally:
-            # Always restore main bus context
-            self.event_bus._base_context.clear()
-            self.event_bus._base_context.update(saved_context)
+                self.event_bus._base_context.update(saved_context)
 
     @staticmethod
     def _validate_execution_components(game: Game, players: List[Player]) -> None:
         """Fail before response acquisition when the Record cannot describe a run."""
-        components = [("Game", game)]
+        required = ("run", "setup", "status", "get_view", "update", "get_player_order")
+        missing = [name for name in required if not callable(getattr(game, name, None))]
+        if missing:
+            raise NotImplementedError(f"Game execution interface is missing: {', '.join(missing)}")
+        components: List[tuple[str, object]] = [("Game", game)]
         for player in players:
             components.extend(
                 [
@@ -2173,7 +2470,7 @@ class Console:
             except Exception as exc:
                 raise ValueError(f"{label} descriptor is not JSON-serializable: {exc}") from exc
         policy = getattr(game.on_action_parse_failure, "__func__", game.on_action_parse_failure)
-        if len(players) == 1 and policy is Game.on_action_parse_failure:
+        if len(players) == 1 and policy is Game.on_action_parse_failure and not game.teams:
             raise ValueError(
                 "A single-player Game must override on_action_parse_failure; "
                 "the inherited FORFEIT policy requires an opponent. "
@@ -2181,7 +2478,7 @@ class Console:
             )
 
     def _execution_error_result(
-        self, snapshot: _ExecutionSnapshot, error: Exception
+        self, snapshot: _ExecutionSnapshot, error: BaseException
     ) -> Optional[MatchResult]:
         """Finalize only a started, unfinished Match using observed state and usage."""
         runtime = snapshot.runtime
@@ -2192,10 +2489,29 @@ class Console:
         ):
             return None
         gameplay = [event for event in runtime.events if event.type == EventType.GAMEPLAY.value]
-        state = gameplay[-1].data["state_after"] if gameplay else snapshot.initial_state
-        player_costs, known_cost = self._compute_cost_deltas(
-            snapshot.players, snapshot.cost_baseline
-        )
+        committed = getattr(error, "committed_state", None)
+        if snapshot.terminal_state is not None:
+            state = snapshot.terminal_state
+        elif getattr(runtime.infrastructure, "mechanic", None) == "simultaneous":
+            # Collection snapshots are not transitions. Prefer the mechanic's
+            # full committed snapshot, including private Game state.
+            if not isinstance(committed, dict):
+                committed = getattr(runtime.infrastructure, "_last_committed_state", None)
+            state = (
+                committed
+                if isinstance(committed, dict)
+                else next(
+                    (
+                        event.data["state_after"]
+                        for event in reversed(runtime.events)
+                        if event.type == "phase_resolved"
+                    ),
+                    snapshot.initial_state,
+                )
+            )
+        else:
+            state = gameplay[-1].data["state_after"] if gameplay else snapshot.initial_state
+        cost_metadata = self._compute_cost_metadata(snapshot.players, snapshot.cost_baseline)
         metadata = self._build_match_metadata(
             snapshot.game,
             [player.name for player in snapshot.players],
@@ -2206,21 +2522,38 @@ class Console:
             runtime,
             False,
             len(gameplay),
-            player_costs,
-            known_cost,
+            cost_metadata["player_costs"],
+            cost_metadata["cost"],
             snapshot.batch,
         )
+        metadata.update(cost_metadata)
         metadata.update(
             outcome="execution_error",
             error_type=type(error).__name__,
             error_message=str(error),
             state_observation="last_observed",
         )
-        if isinstance(error, PlayerResponseUnavailableError):
+        if isinstance(error, ProviderResponseProjectionError):
+            metadata["failed_provider_response"] = {
+                "provider_call": copy.deepcopy(error.provider_call),
+                "usage_info": copy.deepcopy(error.usage_info),
+            }
+        failure_context = getattr(error, "match_context", None)
+        if isinstance(failure_context, dict):
+            # Preserve mechanic attribution, not arbitrary exception attributes.
+            metadata["error_context"] = {
+                key: failure_context[key]
+                for key in ("match_id", "phase_index", "turn_number", "player_name")
+                if key in failure_context
+            }
+        if snapshot.terminal_state is not None:
+            metadata["terminal_game_state_observed"] = True
+            if snapshot.terminal_team_outcomes:
+                metadata["team_outcomes"] = dict(snapshot.terminal_team_outcomes)
+        if isinstance(error, (PlayerResponseUnavailableError, KeyboardInterrupt)):
             metadata["cost"] = None
-            metadata["known_cost_usd"] = known_cost
         return MatchResult(
-            winner=None,
+            winner=snapshot.terminal_winner if snapshot.terminal_state is not None else None,
             final_state=copy.deepcopy(state),
             events=list(runtime.events),
             seed=runtime.seed,
@@ -2238,10 +2571,29 @@ class Console:
             if original is None:
                 continue
 
-            for attr in ("total_cost", "total_tokens"):
-                if hasattr(clone, attr) and hasattr(original, attr):
-                    delta = getattr(clone, attr) - baselines[clone.name][attr]
-                    setattr(original, attr, getattr(original, attr) + delta)
+            baseline = baselines[clone.name]
+            if hasattr(clone, "total_cost") and hasattr(original, "total_cost"):
+                after = _player_cost_snapshot(clone)
+                current = _player_cost_snapshot(original)
+                known_delta = after["known_total_cost"] - baseline["known_total_cost"]
+                if hasattr(original, "known_total_cost"):
+                    original.known_total_cost = current["known_total_cost"] + known_delta
+                original.total_cost = (
+                    None
+                    if current["total_cost"] is None or after["total_cost"] is None
+                    else current["total_cost"] + known_delta
+                )
+                if after["unknown_cost_calls"] is not None:
+                    setattr(
+                        original,
+                        "_unknown_cost_calls",
+                        (current["unknown_cost_calls"] or 0)
+                        + after["unknown_cost_calls"]
+                        - (baseline["unknown_cost_calls"] or 0),
+                    )
+
+            if hasattr(clone, "total_tokens") and hasattr(original, "total_tokens"):
+                original.total_tokens += clone.total_tokens - baseline["total_tokens"]
 
             if hasattr(clone, "response_times") and hasattr(original, "response_times"):
                 start = baselines[clone.name]["response_times"]
@@ -2255,7 +2607,7 @@ class Console:
         previous_match_result: Optional[MatchResult],
         *,
         match_index: int,
-    ) -> tuple[List[Player], List[int], str, Dict[str, Any], Dict[str, float]]:
+    ) -> tuple[List[Player], List[int], str, Dict[str, Any], Dict[str, Dict[str, Any]]]:
         """
         Determine player order and capture cost baseline.
 
@@ -2287,10 +2639,7 @@ class Console:
         original_players = list(players)  # Keep original for metadata
         if game_ordered is not None:
             if not self._is_default_fairness_policy():
-                raise ValueError(
-                    "Custom game.get_player_order() is incompatible with non-default console fairness policies. "
-                    "Use pairing_policy='none' and first_player_policy='random', or remove the game override."
-                )
+                raise ordering_conflict(self.config)
             # Game overrode ordering - validate (H4)
             self._validate_player_list(players, game_ordered)
             ordered_players = game_ordered
@@ -2311,7 +2660,7 @@ class Console:
 
         # Track per-player API cost baseline prior to handshake/turns
         cost_baseline = {
-            player.name: float(getattr(player, "total_cost"))
+            player.name: _player_cost_snapshot(player)
             for player in ordered_players
             if hasattr(player, "total_cost")
         }
@@ -2324,32 +2673,47 @@ class Console:
 
         return ordered_players, player_order, player_order_source, first_player, cost_baseline
 
-    def _compute_cost_deltas(
+    def _compute_cost_metadata(
         self,
         ordered_players: List[Player],
-        cost_baseline: Dict[str, float],
-    ) -> tuple[Dict[str, float], float]:
-        """
-        Compute per-player API cost deltas.
-
-        Extracted from play_match() to enable reuse in worker path.
-
-        Returns:
-            Tuple of (player_costs, total_match_cost)
-        """
-        player_costs: Dict[str, float] = {}
-        total_match_cost = 0.0
+        cost_baseline: Dict[str, Dict[str, Any]],
+    ) -> Dict[str, Any]:
+        """Calculate Match-local known subtotals and uncertainty from cumulative deltas."""
+        player_costs: Dict[str, Optional[float]] = {}
+        player_known_costs: Dict[str, float] = {}
         for player in ordered_players:
             if player.name not in cost_baseline:
                 continue
-            before_cost = cost_baseline[player.name]
-            after_cost = float(getattr(player, "total_cost"))
-            delta = after_cost - before_cost
-            if delta < 0:
-                delta = 0.0
-            player_costs[player.name] = delta
-            total_match_cost += delta
-        return player_costs, total_match_cost
+            before = cost_baseline[player.name]
+            after = _player_cost_snapshot(player)
+            known_delta = max(0.0, after["known_total_cost"] - before["known_total_cost"])
+            if before["unknown_cost_calls"] is not None and after["unknown_cost_calls"] is not None:
+                unknown = after["unknown_cost_calls"] > before["unknown_cost_calls"]
+            else:
+                # Older custom Players lack a counter; an unavailable cumulative
+                # total cannot establish a known Match-local cost.
+                unknown = after["total_cost"] is None
+            player_known_costs[player.name] = known_delta
+            player_costs[player.name] = None if unknown else known_delta
+        known_cost = sum(player_known_costs.values(), 0.0)
+        return {
+            "player_costs": player_costs,
+            "player_known_costs": player_known_costs,
+            "known_cost_usd": known_cost,
+            "cost": None if any(cost is None for cost in player_costs.values()) else known_cost,
+        }
+
+    def _execution_configuration(self) -> Dict[str, Any]:
+        """Preserve the resolved settings in the execution event, including replay input."""
+        config = self.session_state.config
+        policy = config.conclusion
+        return {
+            "max_turns": config.max_turns,
+            "concurrency": config.concurrency,
+            "conclusion": {"enabled": policy.enabled, "mode": policy.mode, "player": policy.player},
+            "assurance": "resolved_session_configuration",
+            "origin": "not_tracked",
+        }
 
     def _build_match_metadata(
         self,
@@ -2362,8 +2726,8 @@ class Console:
         runtime: MatchExecutionContext,
         truncated: bool,
         turn_count: int,
-        player_costs: Dict[str, float],
-        total_match_cost: float,
+        player_costs: Dict[str, Optional[float]],
+        total_match_cost: Optional[float],
         batch_ctx: BatchContext,
     ) -> Dict[str, Any]:
         """
@@ -2379,10 +2743,11 @@ class Console:
             runtime.started_at + match_duration, tz=timezone.utc
         ).isoformat()
 
-        return {
+        metadata = {
             "game": game.__class__.__name__,
             "players": player_names,  # Recorder expects this (ordered list post-ordering)
             "player_names": player_names,  # Ordered list post-ordering
+            "player_summaries": copy.deepcopy(runtime.player_summaries),
             "player_order": player_order,  # Original indices (M4)
             "player_order_source": player_order_source,  # "console" or "game" (M4)
             "first_player": first_player,  # {"name": str, "index": int} (M4)
@@ -2398,11 +2763,35 @@ class Console:
             "seed": runtime.seed,
             "batch_id": batch_ctx.batch_id,
             "truncated_by_max_turns": truncated,
-            "turns": turn_count,  # M1: Include turn count
+            **_recorded_execution_counts(runtime.events),  # M1: recorded decisions / distinct turns
             "player_costs": player_costs,
             "cost": total_match_cost,
             "schema_version": Recorder.SCHEMA_VERSION,
+            **(
+                {"checkpoint": self._checkpoint_session.provenance()}
+                if getattr(self, "_checkpoint_session", None) is not None
+                else {}
+            ),
         }
+        if getattr(runtime.infrastructure, "mechanic", None) == "simultaneous":
+            metadata.update(
+                mechanic="simultaneous",
+                outcome="truncated" if truncated else "completed",
+                resolved_phase_count=sum(e.type == "phase_resolved" for e in runtime.events),
+                first_player=None,
+            )
+            # Administrative order is retained in player_order. It is not an
+            # effective first decision advantage in a joint phase.
+            metadata["fairness_policy"]["effective_first_player"] = None
+        if getattr(game, "teams", ()):
+            # A terminal classification is added separately from Game.status().
+            # The empty map declares scope even before a terminal result exists;
+            # consumers must not guess scope from arbitrary historical Game state.
+            metadata["team_outcomes"] = {}
+            metadata.setdefault("outcome", "completed")
+        if truncated:
+            metadata["outcome"] = "truncated"
+        return metadata
 
     def _build_handshake_rejected_result(
         self,
@@ -2413,7 +2802,7 @@ class Console:
         player_order: List[int],
         player_order_source: str,
         first_player: Dict[str, Any],
-        cost_baseline: Dict[str, float],
+        cost_baseline: Dict[str, Dict[str, Any]],
         runtime: MatchExecutionContext,
         batch_ctx: BatchContext,
         rejection: HandshakeRejectedError,
@@ -2434,7 +2823,7 @@ class Console:
             0.0,
             batch_ctx,
         )
-        player_costs, total_match_cost = self._compute_cost_deltas(ordered_players, cost_baseline)
+        metadata.update(self._compute_cost_metadata(ordered_players, cost_baseline))
         metadata.update(
             {
                 "outcome": "aborted",
@@ -2443,8 +2832,6 @@ class Console:
                 "handshake_rejection_reason": rejection.reason,
                 "handshake_completed": False,
                 "turns": 0,
-                "player_costs": player_costs,
-                "cost": total_match_cost,
             }
         )
         return MatchResult(
@@ -2464,7 +2851,7 @@ class Console:
         player_order: List[int],
         player_order_source: str,
         first_player: Dict[str, Any],
-        cost_baseline: Dict[str, float],
+        cost_baseline: Dict[str, Dict[str, Any]],
         runtime: MatchExecutionContext,
         batch_ctx: BatchContext,
         unavailability: HandshakeUnavailableError,
@@ -2485,7 +2872,7 @@ class Console:
             0.0,
             batch_ctx,
         )
-        player_costs, known_cost = self._compute_cost_deltas(ordered_players, cost_baseline)
+        metadata.update(self._compute_cost_metadata(ordered_players, cost_baseline))
         provider_call = unavailability.error.provider_call
         dispatch_started = any(
             isinstance(attempt, dict) and attempt.get("sdk_request") is not None
@@ -2504,10 +2891,10 @@ class Console:
                 "provider_error_type": unavailability.error.cause_type,
                 "provider_error": unavailability.error.cause_message,
                 "response_available": False,
-                "player_costs": player_costs,
-                "known_cost_usd": known_cost,
-                "cost_status": "unavailable" if dispatch_started else "known",
-                "cost": None if dispatch_started else known_cost,
+                "cost_status": (
+                    "unavailable" if dispatch_started or metadata["cost"] is None else "known"
+                ),
+                "cost": None if dispatch_started else metadata["cost"],
             }
         )
         return MatchResult(
@@ -2585,7 +2972,7 @@ class Console:
                 seed=seed,
                 previous_match_result=previous_match_result,
             )
-        except Exception as exc:
+        except (Exception, KeyboardInterrupt) as exc:
             snapshot = self._execution_snapshot
             if snapshot is not None:
                 result = self._execution_error_result(snapshot, exc)
@@ -2615,19 +3002,26 @@ class Console:
         previous_match_result: Optional[MatchResult] = None,
     ) -> MatchResult:
         """Execute a single match."""
-        runtime = self._create_match_runtime(seed)
-        self.first_player_info = None
-
-        # Determine player order using extracted helper
-        ordered_players, player_order, player_order_source, first_player, cost_baseline = (
-            self._determine_player_order_and_baseline(
-                game,
-                players,
-                runtime,
-                previous_match_result,
-                match_index=match_index,
+        checkpoint_session = getattr(self, "_checkpoint_session", None)
+        restoring = checkpoint_session is not None and checkpoint_session.resume
+        if restoring:
+            assert checkpoint_session is not None
+            runtime, ordering = checkpoint_session.runtime_and_order()
+            ordered_players, player_order, player_order_source, first_player, cost_baseline = (
+                ordering
             )
-        )
+        else:
+            runtime = self._create_match_runtime(seed)
+            ordered_players, player_order, player_order_source, first_player, cost_baseline = (
+                self._determine_player_order_and_baseline(
+                    game,
+                    players,
+                    runtime,
+                    previous_match_result,
+                    match_index=match_index,
+                )
+            )
+        self.first_player_info = None
 
         player_names = [player.name for player in ordered_players]
         self._execution_snapshot = _ExecutionSnapshot(
@@ -2652,104 +3046,147 @@ class Console:
 
         infra_runtime = self._create_infrastructure_runtime(game, runtime, previous_match_result)
 
-        temp_emitter = GameEventEmitter(self.event_bus, runtime.match_id)
-        temp_factory = EventFactory(runtime.match_id)
-        game.bind_event_factory(temp_factory)
-        game.bind_event_emitter(temp_emitter)
-        try:
-            setup_rng = infra_runtime.fork_rng("setup")
-            state = game.setup(player_names, seed=setup_rng.seed)
-            if not isinstance(state, dict):
-                raise TypeError(
-                    f"{game.__class__.__name__}.setup() must return a dict, got {type(state).__name__}"
-                )
-            state.setdefault("_turn_count", 1)
-            state["_first_player_idx"] = 0
-            self._execution_snapshot.initial_state = copy.deepcopy(state)
-            infra_runtime.validate_state(state)
+        if restoring:
+            assert checkpoint_session is not None
+            checkpoint_session.restore(runtime, infra_runtime, ordered_players)
+        else:
+            setup_events = []
+            match_opened = False
 
-            self._dispatch_event(
-                EventType.MATCH_START,
-                events=runtime.events,
-                game=game,  # Recorder expects game object
-                players=ordered_players,  # Recorder expects player objects (ordered)
-                match_id=runtime.match_id,
-                seed=runtime.seed,  # Per SPEC-OBSERVABILITY §9.1
-                player_names=player_names,  # Ordered list post-ordering
-                player_order=player_order,  # Original indices
-                player_order_source=player_order_source,  # "console" or "game"
-                first_player=first_player,  # {"name": str, "index": int}
-                fairness_policy=self._build_fairness_policy_metadata(
-                    match_index=match_index,
-                    player_order=player_order,
-                    first_player=first_player,
-                ),
+            def dispatch_game_event(event_type, **payload):
+                if match_opened:
+                    infra_runtime.emit_event(event_type, **payload)
+                else:
+                    setup_events.append((event_type, copy.deepcopy(payload)))
+
+            temp_emitter = GameEventEmitter(
+                self.event_bus, runtime.match_id, dispatch=dispatch_game_event
             )
-
+            temp_factory = EventFactory(runtime.match_id)
+            game.bind_event_factory(temp_factory)
+            game.bind_event_emitter(temp_emitter)
             try:
-                state = self._run_handshake(game, ordered_players, runtime, infra_runtime, state)
-            except HandshakeRejectedError as rejection:
-                match_result = self._build_handshake_rejected_result(
-                    game=game,
-                    ordered_players=ordered_players,
-                    player_names=player_names,
-                    player_order=player_order,
-                    player_order_source=player_order_source,
-                    first_player=first_player,
-                    cost_baseline=cost_baseline,
-                    runtime=runtime,
-                    batch_ctx=batch_ctx,
-                    rejection=rejection,
-                )
-                self._dispatch_event(
-                    EventType.MATCH_END,
-                    events=runtime.events,
-                    result=match_result,
-                )
-                match_result.events = list(runtime.events)
-                self.event_bus.clear_context("match_id", "phase_index")
-                self._current_match_id = None
-                self._current_match_index = None
-                self._current_match_seed = None
-                self._current_phase_index = None
-                self.game = None
-                self.players = []
-                return match_result
-            except HandshakeUnavailableError as unavailability:
-                match_result = self._build_handshake_unavailable_result(
-                    game=game,
-                    ordered_players=ordered_players,
-                    player_names=player_names,
-                    player_order=player_order,
-                    player_order_source=player_order_source,
-                    first_player=first_player,
-                    cost_baseline=cost_baseline,
-                    runtime=runtime,
-                    batch_ctx=batch_ctx,
-                    unavailability=unavailability,
-                )
-                self._dispatch_event(
-                    EventType.MATCH_END,
-                    events=runtime.events,
-                    result=match_result,
-                )
-                match_result.events = list(runtime.events)
-                self.event_bus.clear_context("match_id", "phase_index")
-                self._current_match_id = None
-                self._current_match_index = None
-                self._current_match_seed = None
-                self._current_phase_index = None
-                self.game = None
-                self.players = []
-                return match_result
+                setup_rng = infra_runtime.fork_rng("setup")
+                assert setup_rng.seed is not None
+                state = game.setup(player_names, seed=setup_rng.seed)
+                if not isinstance(state, dict):
+                    raise TypeError(
+                        f"{game.__class__.__name__}.setup() must return a dict, got {type(state).__name__}"
+                    )
+                state.setdefault("_turn_count", 1)
+                state["_first_player_idx"] = 0
+                self._execution_snapshot.initial_state = copy.deepcopy(state)
+                infra_runtime.validate_state(state)
 
-            self._execution_snapshot.initial_state = copy.deepcopy(state)
-            infra_runtime.initial_state = state
-            infra_runtime.validate_state(state)
-        finally:
-            game.bind_event_factory(None)
-            game.bind_event_emitter(None)
-            temp_emitter.clear_phase_index()
+                runtime.player_summaries = _capture_player_summaries(ordered_players)
+                self._dispatch_event(
+                    EventType.MATCH_START,
+                    events=runtime.events,
+                    game=game,  # Recorder expects game object
+                    execution_config=self._execution_configuration(),
+                    players=ordered_players,  # Recorder expects player objects (ordered)
+                    player_summaries=runtime.player_summaries,
+                    match_id=runtime.match_id,
+                    seed=runtime.seed,  # Per SPEC-OBSERVABILITY §9.1
+                    player_names=player_names,  # Ordered list post-ordering
+                    player_order=player_order,  # Original indices
+                    player_order_source=player_order_source,  # "console" or "game"
+                    first_player=first_player,  # {"name": str, "index": int}
+                    fairness_policy=self._build_fairness_policy_metadata(
+                        match_index=match_index,
+                        player_order=player_order,
+                        first_player=first_player,
+                    ),
+                    execution_configuration=execution_configuration(
+                        game=game,
+                        players=ordered_players,
+                        config=self.config,
+                        seed=runtime.seed,
+                        seed_source=batch_ctx.seed_source,
+                        base_seed=batch_ctx.seed,
+                        match_index=match_index,
+                        player_order=player_order,
+                        player_order_source=player_order_source,
+                        preparation=self._prepared_configuration,
+                        producer=self._session_context._producer,
+                    ),
+                    **self._preparation_identity(),
+                )
+
+                match_opened = True
+                for setup_event_type, setup_payload in setup_events:
+                    infra_runtime.emit_event(setup_event_type, **setup_payload)
+                setup_events.clear()
+
+                try:
+                    state = self._run_handshake(
+                        game, ordered_players, runtime, infra_runtime, state
+                    )
+                except HandshakeRejectedError as rejection:
+                    match_result = self._build_handshake_rejected_result(
+                        game=game,
+                        ordered_players=ordered_players,
+                        player_names=player_names,
+                        player_order=player_order,
+                        player_order_source=player_order_source,
+                        first_player=first_player,
+                        cost_baseline=cost_baseline,
+                        runtime=runtime,
+                        batch_ctx=batch_ctx,
+                        rejection=rejection,
+                    )
+                    self._dispatch_event(
+                        EventType.MATCH_END,
+                        events=runtime.events,
+                        result=match_result,
+                    )
+                    match_result.events = list(runtime.events)
+                    self.event_bus.clear_context("match_id", "phase_index")
+                    self._current_match_id = None
+                    self._current_match_index = None
+                    self._current_match_seed = None
+                    self._current_phase_index = None
+                    self.game = None
+                    self.players = []
+                    return match_result
+                except HandshakeUnavailableError as unavailability:
+                    match_result = self._build_handshake_unavailable_result(
+                        game=game,
+                        ordered_players=ordered_players,
+                        player_names=player_names,
+                        player_order=player_order,
+                        player_order_source=player_order_source,
+                        first_player=first_player,
+                        cost_baseline=cost_baseline,
+                        runtime=runtime,
+                        batch_ctx=batch_ctx,
+                        unavailability=unavailability,
+                    )
+                    self._dispatch_event(
+                        EventType.MATCH_END,
+                        events=runtime.events,
+                        result=match_result,
+                    )
+                    match_result.events = list(runtime.events)
+                    self.event_bus.clear_context("match_id", "phase_index")
+                    self._current_match_id = None
+                    self._current_match_index = None
+                    self._current_match_seed = None
+                    self._current_phase_index = None
+                    self.game = None
+                    self.players = []
+                    return match_result
+
+                self._execution_snapshot.initial_state = copy.deepcopy(state)
+                infra_runtime.initial_state = state
+                infra_runtime.validate_state(state)
+            finally:
+                game.bind_event_factory(None)
+                game.bind_event_emitter(None)
+                temp_emitter.clear_phase_index()
+
+            if checkpoint_session is not None:
+                infra_runtime.checkpoint(infra_runtime.initial_state)
 
         from .types import MatchAbortedError, MatchForfeitedError
 
@@ -2823,11 +3260,7 @@ class Console:
                 "candidates": abort_error.parse_error.parse_result.metadata.get("candidates", []),
             }
 
-            final_player_costs, final_total_match_cost = self._compute_cost_deltas(
-                ordered_players, cost_baseline
-            )
-            metadata["player_costs"] = final_player_costs
-            metadata["cost"] = final_total_match_cost
+            metadata.update(self._compute_cost_metadata(ordered_players, cost_baseline))
 
             match_result = MatchResult(
                 winner=None,
@@ -2911,11 +3344,7 @@ class Console:
                 "candidates": forfeit_error.parse_error.parse_result.metadata.get("candidates", []),
             }
 
-            final_player_costs, final_total_match_cost = self._compute_cost_deltas(
-                ordered_players, cost_baseline
-            )
-            metadata["player_costs"] = final_player_costs
-            metadata["cost"] = final_total_match_cost
+            metadata.update(self._compute_cost_metadata(ordered_players, cost_baseline))
 
             match_result = MatchResult(
                 winner=forfeit_error.winner,  # Opponent wins
@@ -2925,11 +3354,15 @@ class Console:
                 metadata=metadata,
             )
 
+            if checkpoint_session is not None:
+                checkpoint_session.begin_finalization()
+
             self._dispatch_event(
                 EventType.MATCH_END,
                 events=runtime.events,
                 result=match_result,
             )
+            match_result.events = list(runtime.events)
 
             # Clear console context and return normally (match completed with winner)
             self.event_bus.clear_context("match_id", "phase_index")
@@ -2966,6 +3399,12 @@ class Console:
             batch_ctx,
         )
 
+        if infra_runtime.mechanic == "simultaneous" and not status.is_over and not truncated:
+            metadata["outcome"] = "incomplete"
+        team_outcomes = _status_team_outcomes(status, final_state)
+        if team_outcomes:
+            metadata["team_outcomes"] = team_outcomes
+
         match_result = MatchResult(
             winner=status.winner,
             final_state=copy.deepcopy(final_state),
@@ -2974,15 +3413,20 @@ class Console:
             metadata=metadata,
         )
 
+        if status.is_over:
+            self._execution_snapshot.terminal_state = copy.deepcopy(final_state)
+            self._execution_snapshot.terminal_winner = status.winner
+            self._execution_snapshot.terminal_team_outcomes = dict(team_outcomes)
+
+        # Claim the finalization window before any conclusion can run.
+        if checkpoint_session is not None:
+            checkpoint_session.begin_finalization()
+
         # Run conclusion phase BEFORE MATCH_END so spectators see reflections
         self._run_conclusion(ordered_players, match_result, runtime)
 
         # Recompute per-player API cost deltas after conclusions to include reflection spend
-        final_player_costs, final_total_match_cost = self._compute_cost_deltas(
-            ordered_players, cost_baseline
-        )
-        match_result.metadata["player_costs"] = final_player_costs
-        match_result.metadata["cost"] = final_total_match_cost
+        match_result.metadata.update(self._compute_cost_metadata(ordered_players, cost_baseline))
 
         # Emit MATCH_END after conclusions
         self._dispatch_event(
@@ -3007,6 +3451,8 @@ class Console:
         error: "ActionParseError",
         turn_context: "TurnContext",
         game: "Game",
+        *,
+        forced_policy: Optional["ParseFailurePolicy"] = None,
     ) -> "ParseFailurePolicy":
         """
         Handle action parsing failure per SPEC-CONSOLE v0.5.0 §6.11 PF2.
@@ -3033,14 +3479,22 @@ class Console:
         parse_result = error.parse_result
 
         # Step 1: Call game hook to determine policy (PF2 step 4)
-        policy = game.on_action_parse_failure(player.name, error, turn_context)
+        from .types import ParseFailurePolicy
+
+        policy = (
+            ParseFailurePolicy.ABORT_MATCH
+            if parse_result.metadata.get("contract_integrity_error")
+            else forced_policy or game.on_action_parse_failure(player.name, error, turn_context)
+        )
 
         # Step 2: Emit PLAYER_ACTION_PARSE_FAILED event with policy (PF2 step 2)
         # IMPORTANT: Emit AFTER hook so policy_outcome is included
         # Schema v1.3: Include prompt metadata (PM1-PM6) in parse failure events
         # Note: Full prompt capture requires player/LLM cooperation - using raw_response as fallback
-        self.event_bus.emit(
+        snapshot = getattr(self, "_execution_snapshot", None)
+        self._dispatch_event(
             EventType.PLAYER_ACTION_PARSE_FAILED,
+            events=snapshot.runtime.events if snapshot is not None else None,
             player=player.name,
             match_id=turn_context.match_id,
             turn_number=turn_context.turn_number,
@@ -3056,6 +3510,7 @@ class Console:
             policy_outcome=policy.value,  # Include policy chosen by game
             # PM1-PM6: Prompt metadata (schema v1.3)
             prompt_text=parse_result.prompt_text,  # PM1: Full prompt text
+            prompt_composition=copy.deepcopy(parse_result.prompt_composition),
             prompt_blocks=parse_result.prompt_blocks,  # PM2: PromptBuilder blocks
             response_text=parse_result.raw_response,  # PM3: LLM response (use raw_response)
             renderer_output=parse_result.renderer_output,
@@ -3066,6 +3521,11 @@ class Console:
             retries=parse_result.retries,
             retry_durations=parse_result.retry_durations,
             attempt_durations=parse_result.attempt_durations,
+            **(
+                {"decision_id": turn_context.decision_id, "phase_index": turn_context.phase_index}
+                if turn_context.decision_id is not None
+                else {}
+            ),
         )
 
         # Step 3: Recorder handles via on_player_action_parse_failed() subscription
@@ -3088,6 +3548,7 @@ class Console:
         *,
         turn_context: TurnContext,
         extras: Optional[Dict[str, Any]] = None,
+        interaction=None,
     ) -> ActionResult:
         """
         Broker a player decision without inspecting game semantics.
@@ -3101,8 +3562,19 @@ class Console:
         """
         from .types import ActionParseError, MatchAbortedError, ParseFailurePolicy
 
+        if interaction is None:
+            from .interaction import resolve_turn_interaction
+
+            config = self.console.config if hasattr(self, "console") else self.config
+            interaction = resolve_turn_interaction(game, player, player_view, turn_context, config)
+        decision_kwargs = {"interaction": interaction} if interaction is not None else {}
         try:
-            action_result = player.decide(player_view, turn_context=turn_context, extras=extras)
+            action_result = player.decide(
+                copy.deepcopy(player_view) if turn_context.decision_id else player_view,
+                turn_context=turn_context,
+                extras=extras,
+                **decision_kwargs,
+            )
         except ActionParseError as parse_error:
             # Handle parse failure via game policy (PF1-PF3)
             policy = self._handle_parse_failure(player, parse_error, turn_context, game)
@@ -3133,6 +3605,9 @@ class Console:
                         "prompt_blocks": parse_error.parse_result.prompt_blocks,
                         "renderer_output": parse_error.parse_result.renderer_output,
                         "controller_format": parse_error.parse_result.controller_format,
+                        "prompt_composition": copy.deepcopy(
+                            parse_error.parse_result.prompt_composition
+                        ),
                         "controller_metadata": parse_error.parse_result.metadata,
                         "usage_info": parse_error.parse_result.usage_info,
                         "provider_call": parse_error.parse_result.provider_call,
@@ -3148,6 +3623,11 @@ class Console:
                     metadata=sentinel_metadata,
                 )
             elif policy == ParseFailurePolicy.FORFEIT:
+                if getattr(game, "teams", ()):
+                    raise ValueError(
+                        "FORFEIT cannot declare an individual winner in a team Match; "
+                        "choose ABORT_MATCH, SKIP_TURN or RETRY_ONCE"
+                    )
                 # Failing player forfeits - opponent wins
                 # For 2-player games, winner is the other player
                 # For multiplayer (>2), use first opponent (game-specific logic may vary)
@@ -3155,6 +3635,11 @@ class Console:
 
                 # Get all player names from Console's player list
                 all_players = [p.name for p in self.players]
+                if turn_context.decision_id and len(all_players) != 2:
+                    raise ValueError(
+                        "Simultaneous FORFEIT requires exactly two Players in the match; "
+                        f"received {len(all_players)}"
+                    )
                 opponents = [name for name in all_players if name != player.name]
                 winner = opponents[0] if opponents else None
 
@@ -3174,10 +3659,6 @@ class Console:
                 # Track retry budget: only retry once per player per turn
                 retry_key = f"{turn_context.match_id}_{turn_context.turn_number}_{player.name}"
 
-                # Check if we have a retry budget tracker (create if needed)
-                if not hasattr(self, "_retry_budget"):
-                    self._retry_budget = {}
-
                 if retry_key in self._retry_budget:
                     # Already retried once - fall back to ABORT_MATCH
                     raise MatchAbortedError(
@@ -3193,25 +3674,26 @@ class Console:
                 # Retry: call player.decide() again with same inputs
                 try:
                     action_result = player.decide(
-                        player_view, turn_context=turn_context, extras=extras
+                        copy.deepcopy(player_view) if turn_context.decision_id else player_view,
+                        turn_context=turn_context,
+                        extras=extras,
+                        **decision_kwargs,
                     )
                     # Retry succeeded - clear retry budget and return result
                     del self._retry_budget[retry_key]
-                    return action_result
                 except ActionParseError as retry_error:
                     # Retry failed - clear budget and fall back to ABORT_MATCH
                     del self._retry_budget[retry_key]
 
                     # PF1/PF2 compliance: Emit parse failure event for retry failure
                     # Even though we're forcing ABORT_MATCH, we must record the second parse failure
-                    retry_policy = self._handle_parse_failure(
-                        player, retry_error, turn_context, game
+                    self._handle_parse_failure(
+                        player,
+                        retry_error,
+                        turn_context,
+                        game,
+                        forced_policy=ParseFailurePolicy.ABORT_MATCH,
                     )
-                    # Policy should be ABORT_MATCH (we force it), but respect hook decision
-                    if retry_policy != ParseFailurePolicy.ABORT_MATCH:
-                        # Game hook tried to override - log warning and force ABORT
-                        # (retry budget exhausted, no other option)
-                        pass  # TODO: Consider logging this edge case
 
                     raise MatchAbortedError(
                         player_name=player.name,
@@ -3227,6 +3709,9 @@ class Console:
             # path by preserving the actionable provider/gameplay exception.
             raise
 
+        from .interaction import check_action_result
+
+        check_action_result(action_result, interaction)
         if not isinstance(action_result, ActionResult):
             raise TypeError(
                 f"Player {player.name}.decide() must return ActionResult, "
@@ -3306,6 +3791,15 @@ class Console:
         extra: Optional[Dict[str, Any]] = None,
     ) -> None:
         """Log structured diagnostic information and emit LOG event."""
+        secrets = credential_values(
+            *(
+                secret
+                for player in self.players
+                for secret in getattr(player, "_credential_values", ())
+            )
+        )
+        message = redact(message, secrets)
+        extra = redact(extra or {}, secrets)
         if self.logger:
             log_method = getattr(self.logger, level, self.logger.info)
             log_method(message, extra=extra)
@@ -3367,7 +3861,7 @@ class Console:
 
         # ML5: Inject logger into monitors and subscribe to console EventBus
         for monitor in monitors:
-            if getattr(monitor, "logger", None) is None:
+            if hasattr(monitor, "logger") and monitor.logger is None:
                 monitor.logger = self.logger
             self.console_bus.subscribe(monitor)
 
@@ -3375,7 +3869,7 @@ class Console:
         """Attach execution-host observers without changing authored policy."""
 
         for monitor in monitors:
-            if getattr(monitor, "logger", None) is None:
+            if hasattr(monitor, "logger") and monitor.logger is None:
                 monitor.logger = self.logger
             self.console_bus.subscribe(monitor)
 
@@ -3461,6 +3955,10 @@ class Console:
         Raises:
             ValueError: If returned list is invalid
         """
+        if not isinstance(game_returned, list):
+            raise ValueError("Game.get_player_order() must return a list of the provided Players")
+        if not all(isinstance(player, Player) for player in game_returned):
+            raise ValueError("Game.get_player_order() must return the provided Player instances")
         # Check length
         if len(game_returned) != len(original):
             raise ValueError(
@@ -3524,7 +4022,12 @@ class Console:
                 if idx != self.config.fixed_first_player_index
             ]
         else:  # alternating
-            offset = match_index % len(players)
+            base_index = (
+                match_index // 2
+                if self.config.pairing_policy == "paired_side_swap"
+                else match_index
+            )
+            offset = base_index % len(players)
             ordered_players = list(players[offset:]) + list(players[:offset])
 
         if self.config.pairing_policy == "paired_side_swap":
@@ -3571,7 +4074,7 @@ class Console:
             MatchRuntime instance ready for game.run(runtime, players)
         """
         # Create MatchRuntime (infrastructure context) with all required fields
-        return MatchRuntime(
+        infrastructure = MatchRuntime(
             console=self,
             game=game,
             match_id=exec_ctx.match_id,
@@ -3585,6 +4088,8 @@ class Console:
             previous_match_result=previous_match_result,
             events_list=exec_ctx.events,  # TL6: for replay parity
         )
+        exec_ctx.infrastructure = infrastructure
+        return infrastructure
 
     def _prepare_players(self, players: List[Player]) -> None:
         for player in players:
@@ -3609,6 +4114,8 @@ class Console:
         state = copy.deepcopy(game_state)
         player_names = [p.name for p in players]
         for player in players:
+            from .interaction import phase_protocol
+
             context = HandshakeContext(
                 match_id=runtime.match_id,
                 player_name=player.name,
@@ -3617,17 +4124,20 @@ class Console:
                 seed=runtime.seed,
                 handshake_template_id="default",
                 metadata={
+                    "interaction_protocol": phase_protocol(game, player, "handshake", self.config),
                     "game_instructions": getattr(game, "instructions", ""),
                     "allowed_actions": getattr(game, "allowed_actions", []),
                     "default_handshake_template": getattr(game, "default_handshake_template", None),
                 },
             )
-            # Bind controller to game before handshake (GB1)
-            # This allows controller to provide game-specific format instructions with allowed_actions
-            if hasattr(player, "controller") and hasattr(player.controller, "bind_game"):
-                player.controller.bind_game(self.game)
+            if (context.metadata or {}).get("interaction_protocol") == "contract-v1":
+                from .interaction import require_native_lifecycle
 
+                require_native_lifecycle(player, "handshake")
             bundle = player.build_handshake_bundle(context)
+            from .interaction import check_handshake_bundle
+
+            interaction = check_handshake_bundle(bundle, context)
             prompt_blocks = [
                 {
                     "key": block.key,
@@ -3636,7 +4146,9 @@ class Console:
                 }
                 for block in bundle.blocks
             ]
-            controller_format = player.controller.get_handshake_format_instructions()
+            controller_format = (
+                (bundle.metadata.get("composition") or {}).get("inputs") or {}
+            ).get("handshake_controller_format")
 
             self._dispatch_event(
                 EventType.PLAYER_HANDSHAKE_START,
@@ -3644,6 +4156,7 @@ class Console:
                 player=player.name,
                 match_id=runtime.match_id,
                 prompt_text=bundle.text,
+                prompt_composition=copy.deepcopy(bundle.metadata.get("composition")),
                 prompt_blocks=prompt_blocks,
                 controller_format=controller_format,
             )
@@ -3664,6 +4177,7 @@ class Console:
                     },
                     controller_format=controller_format,
                     prompt_text=bundle.text,
+                    prompt_composition=copy.deepcopy(bundle.metadata.get("composition")),
                     prompt_blocks=prompt_blocks,
                     renderer_output=None,
                     usage_info=None,
@@ -3680,7 +4194,11 @@ class Console:
             response_text = response.response_text
             usage_info = response.usage_info
 
-            result = player.controller.validate_handshake(response_text, context=context)
+            result = (
+                interaction.contract.validate_handshake(response_text, context)
+                if interaction
+                else player.controller.validate_handshake(response_text, context=context)
+            )
             controller_metadata = result.metadata or {}
             normalized_response = result.normalized_response
             if normalized_response is None and result.accepted:
@@ -3697,6 +4215,7 @@ class Console:
                     controller_metadata=controller_metadata,
                     controller_format=controller_format,
                     prompt_text=bundle.text,
+                    prompt_composition=copy.deepcopy(bundle.metadata.get("composition")),
                     prompt_blocks=prompt_blocks,
                     renderer_output=None,
                     usage_info=usage_info,
@@ -3713,33 +4232,32 @@ class Console:
                 )
 
             try:
-                state = game.on_handshake_complete(state, player.name, result) or state
-            except Exception as exc:  # pragma: no cover - defensive
-                raise RuntimeError(
-                    f"{game.__class__.__name__}.on_handshake_complete() failed for player {player.name}"
-                ) from exc
+                updated_state = game.on_handshake_complete(state, player.name, result)
+                if updated_state is not None:
+                    state = updated_state
+                infra_runtime.initial_state = state
+            finally:
+                self._dispatch_event(
+                    EventType.PLAYER_HANDSHAKE_COMPLETE,
+                    events=runtime.events,
+                    player=player.name,
+                    accepted=True,
+                    normalized_response=normalized_response or "",
+                    response_text=response_text,
+                    controller_metadata=controller_metadata,
+                    controller_format=controller_format,
+                    prompt_text=bundle.text,
+                    prompt_composition=copy.deepcopy(bundle.metadata.get("composition")),
+                    prompt_blocks=prompt_blocks,
+                    renderer_output=None,
+                    usage_info=usage_info,
+                    provider_call=response.provider_call,
+                    retries=response.retries,
+                    retry_durations=response.retry_durations,
+                    attempt_durations=response.attempt_durations,
+                )
 
-            runtime.handshake_completed = True
-            infra_runtime.initial_state = state
-            self._dispatch_event(
-                EventType.PLAYER_HANDSHAKE_COMPLETE,
-                events=runtime.events,
-                player=player.name,
-                accepted=True,
-                normalized_response=normalized_response or "",
-                response_text=response_text,
-                controller_metadata=controller_metadata,
-                controller_format=controller_format,
-                prompt_text=bundle.text,
-                prompt_blocks=prompt_blocks,
-                renderer_output=None,
-                usage_info=usage_info,
-                provider_call=response.provider_call,
-                retries=response.retries,
-                retry_durations=response.retry_durations,
-                attempt_durations=response.attempt_durations,
-            )
-
+        runtime.handshake_completed = True
         return state
 
     def _run_conclusion(
@@ -3764,12 +4282,11 @@ class Console:
         if not concluding_players:
             return
 
-        try:
-            concluding_player = self.game.requires_conclusion(match_result.final_state)
-        except Exception as exc:  # pragma: no cover - defensive
-            raise RuntimeError(
-                f"{self.game.__class__.__name__}.requires_conclusion() failed"
-            ) from exc
+        game = self.game
+        if game is None:
+            raise RuntimeError("Conclusion requires an active Game")
+        if game.status(match_result.final_state).is_over:
+            concluding_player = game.requires_conclusion(match_result.final_state)
 
         concluding_names = {p.name for p in concluding_players}
         if concluding_player and concluding_player not in concluding_names:
@@ -3780,20 +4297,20 @@ class Console:
                 )
             concluding_player = None
 
-        outcome_text = _format_match_outcome(match_result.winner)
+        outcome_text = _format_match_outcome(match_result.winner, match_result.metadata)
 
         if concluding_player:
             target = next((p for p in concluding_players if p.name == concluding_player), None)
             if target is None:
                 raise ValueError(
-                    f"{self.game.__class__.__name__}.requires_conclusion returned unknown player '{concluding_player}'"
+                    f"{game.__class__.__name__}.requires_conclusion returned unknown player '{concluding_player}'"
                 )
 
-            prompt = self.game.get_conclusion_prompt(concluding_player, match_result.final_state)
+            prompt = game.get_conclusion_prompt(concluding_player, match_result.final_state)
             match_ctx.conclusion_prompt = prompt
             conclusion_reflection = target.conclude(match_result, match_context=match_ctx)
-            parsed = self.game.parse_conclusion(concluding_player, conclusion_reflection)
-            match_result.final_state = self.game.on_conclusion_received(
+            parsed = game.parse_conclusion(concluding_player, conclusion_reflection)
+            match_result.final_state = game.on_conclusion_received(
                 match_result.final_state, concluding_player, parsed
             )
 
@@ -3823,13 +4340,11 @@ class Console:
                 controller_metadata=controller_metadata,
                 usage_info=prompt_payload.get("usage_info"),
                 provider_call=prompt_payload.get("provider_call"),
+                prompt_composition=copy.deepcopy(prompt_payload.get("prompt_composition")),
             )
 
     def _safe_status(self, game: Game, state: Dict[str, Any]) -> GameStatus:
-        try:
-            return game.status(state)
-        except Exception as exc:  # pragma: no cover - defensive
-            raise RuntimeError(f"{game.__class__.__name__}.status() failed") from exc
+        return game.status(state)
 
     def _dispatch_event(
         self,
@@ -3839,9 +4354,18 @@ class Console:
         **payload: Any,
     ) -> None:
         """Send event through EventBus and optionally capture snapshot."""
+        # Redact known credentials only in observation copies, never in live
+        # Player/Game objects or the actual response-source input.
+        secrets = tuple(
+            secret
+            for player in self.players
+            for secret in getattr(player, "_credential_values", ())
+        )
+        payload = redact(payload, secrets)
+
         # Selectively deepcopy payload, excluding objects that may contain unpicklable elements
         # (e.g., Player objects with OpenAI clients containing thread locks)
-        event_payload = {}
+        event_payload: Dict[str, Any] = {}
         for key, value in payload.items():
             # Don't deepcopy Player, Game, or Spectator objects - they're read-only in events
             if isinstance(value, (Player, Game, Spectator)):
@@ -3856,7 +4380,12 @@ class Console:
             else:
                 event_payload[key] = copy.deepcopy(value)
 
-        self.event_bus.emit(event_type, **event_payload)
+        emitted_event = self.event_bus._make_event(event_type, **event_payload)
+        if events is not None:
+            events.append(self._make_event_snapshot(emitted_event))
+        self.event_bus._emit_event(emitted_event)
+        if event_type in (EventType.MATCH_END, EventType.MATCH_END.value):
+            self._total_matches += 1
         if event_type == EventType.GAMEPLAY and self._current_match_index is not None:
             turn_context = event_payload.get("turn_context") or {}
             action = event_payload.get("action") or {}
@@ -3875,22 +4404,11 @@ class Console:
                     "state_after": copy.deepcopy(event_payload.get("state_after") or {}),
                 },
             )
-        if events is not None:
-            snapshot = self._make_event_snapshot(event_type, payload)
-            events.append(snapshot)
 
-    def _make_event_snapshot(self, event_type: EventType, payload: Dict[str, Any]) -> Event:
-        context: Dict[str, Any] = {
-            "session_id": self.session_state.session_id,
-            "timestamp": time.time(),
-            "monotonic_time": time.monotonic(),
-        }
-        if self._current_batch_id:
-            context["batch_id"] = self._current_batch_id
-        if self._current_match_id:
-            context["match_id"] = self._current_match_id
-        if self._current_phase_index is not None:
-            context["phase_index"] = self._current_phase_index
+    def _make_event_snapshot(self, emitted_event: Event) -> Event:
+        """Snapshot the emitted facts without generating a second clock."""
+        context = copy.deepcopy(emitted_event.context)
+        payload = emitted_event.data
 
         # Selectively deepcopy payload for snapshot, excluding unpicklable objects
         snapshot_data = {}
@@ -3914,9 +4432,11 @@ class Console:
                 snapshot_data[key] = copy.deepcopy(value)
 
         return Event(
-            type=event_type.value,
+            type=emitted_event.type,
             data=snapshot_data,
             context=context,
+            timestamp=emitted_event.timestamp,
+            duration=emitted_event.duration,
         )
 
     def _emit_console_event(self, event_type: EventType, payload: Dict[str, Any]) -> None:

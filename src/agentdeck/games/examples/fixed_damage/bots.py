@@ -17,7 +17,7 @@ class FixedDamagePolicyBot(Player):
     scaffolding or ad hoc prompt processing outside the player contract.
     """
 
-    def __init__(self, name: str, *, controller=None, model: str = "fixed-damage-policy", **config):
+    def __init__(self, name: str, *, controller=None, model: Optional[str] = None, **config):
         if controller is None:
             controller = ActionOnlyController()
         super().__init__(name=name, controller=controller, model=model, **config)
@@ -85,7 +85,7 @@ class PotionAt80Bot(FixedDamagePolicyBot):
     """Heals whenever current HP is 80 or lower and a potion remains."""
 
     def __init__(self, name: str, *, threshold: int = 80, **kwargs):
-        super().__init__(name=name, **kwargs)
+        super().__init__(name=name, threshold=threshold, **kwargs)
         self.threshold = threshold
 
     def choose_action(self, view_state: Dict[str, int]) -> str:

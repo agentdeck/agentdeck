@@ -1,0 +1,67 @@
+{
+  "assumptions": [],
+  "corpus": {
+    "complete": true,
+    "corpus_sha256": "b0adef6faa8b476961cdfb2f25162bf7d2651910409d3faf5f95672332b5d67c",
+    "expected_record_count": 4,
+    "origin_identity_sha256": "97a1fb454a6e299846cf72ce73a2c9643c429d2f82acb81c4e1983c077837857",
+    "origin_kind": "study_execution",
+    "record_count": 4
+  },
+  "derivation_status": "complete",
+  "diagnostics": [],
+  "evidence_sha256": "f713bc1711954802b59783f03b4340bd7808c3d3b3532e263103d3418a131056",
+  "measure": {
+    "id": "record-count",
+    "material_environment_sha256": "e23f6c69d7730f66964a9f8869402bcdca4548fb71597262bf9f886f1894e2b4",
+    "measure_sha256": "dc117cd939f382776d1b8f505741a6ea9fe2c29f0b94cdfcf0389652b9ba54c2",
+    "parameters": {}
+  },
+  "research_contract_version": "0.1.0",
+  "results": [
+    {
+      "dimensions": {
+        "cell": "full"
+      },
+      "metric": "record-count",
+      "result_sha256": "de0245c8a73caea2e6dea4c53df7d8df216948f576c2a0b931d7fa3c1705d2fd",
+      "status": "available",
+      "support": {
+        "count": 2,
+        "unit": "records"
+      },
+      "unit": "count",
+      "value": 2
+    },
+    {
+      "dimensions": {
+        "cell": "partial"
+      },
+      "metric": "record-count",
+      "result_sha256": "2fe878c9d1ca934f4fb00271d2ab4df20c1b3e406391d917a948ffefdf224af3",
+      "status": "available",
+      "support": {
+        "count": 2,
+        "unit": "records"
+      },
+      "unit": "count",
+      "value": 2
+    }
+  ],
+  "schema_version": 1,
+  "study": {
+    "cells": [
+      "partial",
+      "full"
+    ],
+    "id": "information-grounding",
+    "intent": "confirmatory",
+    "phases": [
+      {
+        "id": "p1",
+        "kind": "study"
+      }
+    ],
+    "plan_sha256": "16832db77a8fe663e0ccabea14e801d64000c4ae86be4d1a3d5e79bd773cfbc7"
+  }
+}

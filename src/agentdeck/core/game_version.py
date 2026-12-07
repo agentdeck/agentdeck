@@ -37,13 +37,14 @@ def _declared_modules(game: Any) -> Optional[tuple[str, ...]]:
         raise ValueError("GAME_IMPLEMENTATION_MODULES must contain qualified module names")
     if len(set(modules)) != len(modules):
         raise ValueError("GAME_IMPLEMENTATION_MODULES must not contain duplicates")
-    return modules
+    return tuple(sorted(modules))
 
 
 def _module_bytes(module_name: str) -> Optional[bytes]:
     try:
         spec = importlib.util.find_spec(module_name)
-    except (ImportError, AttributeError, ValueError):
+    except Exception:
+        # Unresolvable package metadata cannot block an otherwise valid Game.
         return None
     origin = getattr(spec, "origin", None) if spec else None
     if not isinstance(origin, str) or origin in {"built-in", "frozen"}:

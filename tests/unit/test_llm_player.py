@@ -9,10 +9,7 @@ import pytest
 
 from agentdeck.controllers.action_only import ActionOnlyController
 from agentdeck.core.conversation import ConversationManager
-from agentdeck.core.provider_call_journal import (
-    MemoryProviderCallJournal,
-    ProviderCallCustodyError,
-)
+from agentdeck.core.provider_call_journal import MemoryProviderCallJournal, ProviderCallCustodyError
 from agentdeck.core.types import (
     ActionParseError,
     HandshakeContext,
@@ -33,7 +30,7 @@ class DummyLLMPlayer(LLMPlayer):
     api_key_env_var = "DUMMY_API_KEY"
 
     def _get_api_key_from_env(self):
-        return "dummy"
+        return "dummy-player-fixture-api-key"
 
     def _initialize_client(self):
         """Skip client initialisation for tests."""
@@ -66,6 +63,7 @@ class AuditLLMPlayer(LLMPlayer):
         arguments = {
             "model": self.model,
             "messages": messages,
+            "instructions": self.instructions,
             "temperature": self.temperature,
         }
         self._capture_sdk_request("audit.responses.create", arguments)
@@ -113,7 +111,7 @@ def test_llmplayer_conclude_uses_default_template():
     player = DummyLLMPlayer(
         name="Alice",
         controller=ActionOnlyController(),
-        api_key="dummy",
+        api_key="fixture-api-credential",
     )
 
     reflection = player.conclude(_make_match_result("Alice"), match_context=_make_match_context())
@@ -134,7 +132,7 @@ def test_llmplayer_conclude_formats_outcome_for_loss():
     player = DummyLLMPlayer(
         name="Alice",
         controller=ActionOnlyController(),
-        api_key="dummy",
+        api_key="fixture-api-credential",
     )
 
     player.conclude(_make_match_result("Bob"), match_context=_make_match_context())
@@ -147,7 +145,7 @@ def test_llmplayer_conclude_handles_draw():
     player = DummyLLMPlayer(
         name="Alice",
         controller=ActionOnlyController(),
-        api_key="dummy",
+        api_key="fixture-api-credential",
     )
 
     match_result = _make_match_result(winner=None)
@@ -161,7 +159,7 @@ def test_llmplayer_conclude_hides_engine_internal_state_keys():
     player = DummyLLMPlayer(
         name="Alice",
         controller=ActionOnlyController(),
-        api_key="dummy",
+        api_key="fixture-api-credential",
     )
 
     match_result = MatchResult(
@@ -194,7 +192,7 @@ def test_llmplayer_decide_preserves_usage_info_in_action_metadata():
     player = DummyLLMPlayer(
         name="Alice",
         controller=ActionOnlyController(),
-        api_key="dummy",
+        api_key="fixture-api-credential",
     )
     usage_info = {
         "tokens": 42,
@@ -443,7 +441,7 @@ def test_llmplayer_handshake_uses_game_default_template_and_frontloads_action_fo
     player = DummyLLMPlayer(
         name="Alice",
         controller=controller,
-        api_key="dummy",
+        api_key="fixture-api-credential",
     )
     context = HandshakeContext(
         match_id="match-1",
@@ -485,7 +483,7 @@ def test_llmplayer_clone():
         name="Alice",
         controller=ActionOnlyController(),
         renderer=TextRenderer(),
-        api_key="dummy",
+        api_key="fixture-api-credential",
         temperature=0.5,
     )
 
@@ -509,7 +507,7 @@ def test_llmplayer_describe():
     player = DummyLLMPlayer(
         name="Alice",
         controller=ActionOnlyController(),
-        api_key="dummy",
+        api_key="fixture-api-credential",
         temperature=0.7,
     )
 
@@ -527,7 +525,7 @@ def test_llmplayer_describe_with_disabled_conclusion_template():
     player = DummyLLMPlayer(
         name="Alice",
         controller=ActionOnlyController(),
-        api_key="dummy",
+        api_key="fixture-api-credential",
         conclusion_template=None,
     )
 
@@ -540,10 +538,12 @@ def test_llmplayer_describe_with_disabled_conclusion_template():
 def test_provider_players_require_explicit_model():
     """Provider-backed players must be constructed with an explicit model name."""
     with pytest.raises(ValueError):
-        GPTPlayer(name="Alice", controller=ActionOnlyController(), api_key="dummy")
+        GPTPlayer(name="Alice", controller=ActionOnlyController(), api_key="fixture-api-credential")
 
     with pytest.raises(ValueError):
-        ClaudePlayer(name="Bob", controller=ActionOnlyController(), api_key="dummy")
+        ClaudePlayer(
+            name="Bob", controller=ActionOnlyController(), api_key="fixture-api-credential"
+        )
 
     with pytest.raises(ValueError):
         GeminiPlayer(
@@ -595,7 +595,7 @@ def test_claude_player_uses_high_fallback_max_tokens(monkeypatch):
     player = ClaudePlayer(
         name="Bob",
         controller=ActionOnlyController(),
-        api_key="dummy",
+        api_key="fixture-api-credential",
         model="claude-haiku-4.5-latest",
     )
 
@@ -641,7 +641,7 @@ def test_claude_player_preserves_explicit_max_tokens(monkeypatch):
     player = ClaudePlayer(
         name="Bob",
         controller=ActionOnlyController(),
-        api_key="dummy",
+        api_key="fixture-api-credential",
         model="claude-haiku-4.5-latest",
         max_tokens=1234,
     )
@@ -682,7 +682,7 @@ def test_claude_player_projects_text_blocks_and_preserves_thinking_usage(monkeyp
     player = ClaudePlayer(
         name="Bob",
         controller=ActionOnlyController(),
-        api_key="dummy",
+        api_key="fixture-api-credential",
         model="claude-sonnet-5",
         max_tokens=128,
     )
@@ -723,7 +723,7 @@ def test_claude_player_keeps_missing_thinking_usage_absent(monkeypatch):
     player = ClaudePlayer(
         name="Bob",
         controller=ActionOnlyController(),
-        api_key="dummy",
+        api_key="fixture-api-credential",
         model="claude-sonnet-5",
     )
 
@@ -765,7 +765,7 @@ def test_claude_player_omits_unset_temperature(monkeypatch):
     player = ClaudePlayer(
         name="Bob",
         controller=ActionOnlyController(),
-        api_key="dummy",
+        api_key="fixture-api-credential",
         model="claude-haiku-4-5-20251001",
         temperature=None,
         max_tokens=256,
@@ -816,7 +816,7 @@ def test_claude_player_preserves_temperature_with_current_sdk_shape(monkeypatch)
     player = ClaudePlayer(
         name="Bob",
         controller=ActionOnlyController(),
-        api_key="dummy",
+        api_key="fixture-api-credential",
         model="claude-haiku-4-5-20251001",
         temperature=0.7,
         max_tokens=128,
@@ -834,7 +834,7 @@ def test_reset_conversation_clears_conversation_manager():
     player = DummyLLMPlayer(
         name="Alice",
         controller=ActionOnlyController(),
-        api_key="dummy",
+        api_key="fixture-api-credential",
     )
 
     player._local_history.append({"role": "user", "content": "hi"})
@@ -892,7 +892,9 @@ def test_response_custody_failure_does_not_create_an_undeclared_retry():
 
     assert calls == 1
     assert player.total_tokens == 0
-    assert player.total_cost == 0
+    assert player.total_cost is None
+    assert player.known_total_cost == 0
+    assert player._unknown_cost_calls == 1
     assert journal.entries()[0]["state"] == "dispatch_started"
 
 

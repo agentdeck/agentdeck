@@ -4,12 +4,16 @@ from __future__ import annotations
 
 import base64
 import json
+from types import SimpleNamespace
 
 import pytest
 from google.oauth2 import service_account
 
+from agentdeck import AgentDeck, AgentDeckConfig
 from agentdeck.controllers.action_only import ActionOnlyController
+from agentdeck.games.examples.fixed_damage import FixedDamageGame
 from agentdeck.players.google_player import GeminiPlayer
+from agentdeck.players.mock import MockPlayer
 
 
 def _service_account_payload() -> dict:
@@ -26,6 +30,146 @@ def _service_account_payload() -> dict:
 
 def _encoded_service_account(payload: dict) -> str:
     return base64.b64encode(json.dumps(payload).encode("utf-8")).decode("ascii")
+
+
+@pytest.fixture
+def gemini_sdk_clients(monkeypatch):
+    """Capture the real adapter's client and request arguments without network access."""
+    import google.genai
+
+    clients = []
+
+    class FakeClient:
+        def __init__(self, **kwargs):
+            self.options = kwargs
+            self.requests = []
+            self.models = self
+            clients.append(self)
+
+        def generate_content(self, **kwargs):
+            self.requests.append(kwargs)
+            prompt = kwargs["contents"][-1].parts[0].text
+            return SimpleNamespace(
+                text="OK" if "ready to begin" in prompt else "ACTION: ATTACK",
+                usage_metadata=SimpleNamespace(
+                    prompt_token_count=12, candidates_token_count=4, total_token_count=16
+                ),
+            )
+
+    monkeypatch.setattr(google.genai, "Client", FakeClient)
+    monkeypatch.delenv("GOOGLE_APPLICATION_CREDENTIALS_B64", raising=False)
+    return clients
+
+
+@pytest.mark.parametrize("configuration_source", ["explicit", "environment", "service_account"])
+def test_cl1_gemini_clone_preserves_resolved_configuration(
+    monkeypatch, gemini_sdk_clients, configuration_source
+):
+    """CL1: fresh clients retain resolved provider settings and isolated mutable state."""
+    kwargs = {}
+    monkeypatch.setenv("VERTEX_LOCATION", "global")
+    monkeypatch.setenv("VERTEX_PROJECT_ID", "agentdeck-gcp-project")
+    if configuration_source == "explicit":
+        kwargs = {"project_id": "agentdeck-gcp-project", "location": "global"}
+    elif configuration_source == "service_account":
+        monkeypatch.delenv("VERTEX_PROJECT_ID")
+        monkeypatch.setenv(
+            "GOOGLE_APPLICATION_CREDENTIALS_B64",
+            _encoded_service_account(_service_account_payload()),
+        )
+        monkeypatch.setattr(
+            service_account.Credentials,
+            "from_service_account_info",
+            staticmethod(lambda *args, **kwargs: object()),
+        )
+
+    player = GeminiPlayer(
+        name="Gemini",
+        model="gemini-2.5-flash",
+        temperature=0.2,
+        max_tokens=256,
+        controller=ActionOnlyController(),
+        generation_config={"thinking_config": {"thinking_budget": 0}, "top_p": 0.8},
+        **kwargs,
+    )
+    player.total_tokens = 32
+    player.total_cost = 0.01
+    player.response_times = [0.5]
+    player._local_history = [{"role": "user", "content": "Previous match"}]
+    player.conversation_manager = object()
+    player.logger = object()
+
+    monkeypatch.setenv("VERTEX_LOCATION", "us-central1")
+    monkeypatch.delenv("GOOGLE_APPLICATION_CREDENTIALS_B64", raising=False)
+    if configuration_source == "explicit":
+        monkeypatch.delenv("VERTEX_PROJECT_ID")
+    else:
+        monkeypatch.setenv("VERTEX_PROJECT_ID", "different-project")
+    clone = player.clone()
+    sibling = player.clone()
+
+    assert clone.client is not player.client
+    assert sibling.client is not clone.client
+    for client in gemini_sdk_clients:
+        assert client.options["project"] == "agentdeck-gcp-project"
+        assert client.options["location"] == "global"
+    assert clone.describe()["provider_config"] == player.describe()["provider_config"]
+    clone._make_api_call([{"role": "user", "content": "Your turn"}])
+    request = clone.client.requests[-1]
+    assert request["model"] == player.model
+    assert request["config"].temperature == 0.2
+    assert request["config"].max_output_tokens == 256
+    assert request["config"].thinking_config.thinking_budget == 0
+    assert request["config"].top_p == 0.8
+    assert clone.get_stats() == player.get_stats()
+    assert clone.conversation_manager is None
+    assert clone.logger is None
+    assert clone._local_history == []
+    assert clone.controller is not player.controller
+    clone._generation_overrides["thinking_config"]["thinking_budget"] = 128
+    clone.response_times.append(1.0)
+    for untouched in [player, sibling]:
+        assert untouched.describe()["provider_config"]["generation_config"]["thinking_config"] == {
+            "thinking_budget": 0
+        }
+        assert untouched.response_times == [0.5]
+
+
+@pytest.mark.parametrize("concurrency", [1, 2])
+def test_gemini_execution_preserves_provider_settings(
+    monkeypatch, tmp_path, gemini_sdk_clients, concurrency
+):
+    """CL1 / SPEC-PARALLEL: every worker sends the configured request to the SDK."""
+    monkeypatch.setenv("VERTEX_PROJECT_ID", "environment-project")
+    monkeypatch.setenv("VERTEX_LOCATION", "us-central1")
+    player = GeminiPlayer(
+        name="Gemini",
+        model="gemini-2.5-flash",
+        project_id="explicit-project",
+        location="global",
+        temperature=0.2,
+        max_tokens=256,
+        controller=ActionOnlyController(),
+        generation_config={"thinking_config": {"thinking_budget": 0}},
+        instructions="Follow the format exactly.",
+    )
+    config = AgentDeckConfig(seed=42, concurrency=concurrency, run_dir=tmp_path)
+    with AgentDeck(game=FixedDamageGame(max_health=40), session=config) as deck:
+        results = deck.play([player, MockPlayer(name="Opponent")], matches=2)
+
+    assert len(results) == 2
+    assert all(result.winner in {"Gemini", "Opponent"} for result in results)
+    active_clients = [client for client in gemini_sdk_clients if client.requests]
+    assert len(active_clients) == concurrency
+    assert len(gemini_sdk_clients) == (1 if concurrency == 1 else 3)
+    for client in active_clients:
+        assert client.options["project"] == "explicit-project"
+        assert client.options["location"] == "global"
+        for request in client.requests:
+            assert request["config"].temperature == 0.2
+            assert request["config"].max_output_tokens == 256
+            assert request["config"].thinking_config.thinking_budget == 0
+            assert request["config"].system_instruction == "Follow the format exactly."
 
 
 def test_gemini_player_infers_project_id_from_b64_credentials(monkeypatch):
@@ -138,11 +282,11 @@ def test_gemini_player_passes_generation_config_to_google_sdk(monkeypatch):
         location="us-central1",
         controller=ActionOnlyController(),
         generation_config={"thinking_config": {"thinking_budget": 0}},
+        instructions="Follow the format exactly.",
     )
 
     response_text, metadata = player._make_api_call(
         [
-            {"role": "system", "content": "Follow the format exactly."},
             {"role": "user", "content": "Reply with ACTION: ATTACK"},
             {"role": "assistant", "content": "ACTION: ATTACK"},
             {"role": "user", "content": "Reply with ACTION: POTION"},
@@ -191,12 +335,12 @@ def test_gemini_player_prices_candidates_and_thoughts_as_output(monkeypatch):
     def fake_init_client(self):
         self.client = type("DummyClient", (), {"models": DummyModels()})()
 
-    def fake_calculate_cost(**kwargs):
+    def fake_estimate_cost(**kwargs):
         captured["pricing"] = kwargs
-        return 0.123
+        return 0.123, {"kind": "base_rate_estimate", "currency": "USD"}
 
     monkeypatch.setattr(GeminiPlayer, "_initialize_client", fake_init_client)
-    monkeypatch.setattr("agentdeck.players.google_player.calculate_cost", fake_calculate_cost)
+    monkeypatch.setattr("agentdeck.players.google_player._estimate_cost", fake_estimate_cost)
     player = GeminiPlayer(
         name="Gemini",
         model="gemini-2.5-flash",

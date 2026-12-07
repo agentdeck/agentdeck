@@ -393,7 +393,9 @@ class CombatRetroJrpgSceneRenderer {
   _updateMessage(frame) {
     if (!frame) return;
 
-    const action = (frame.action || 'READY').toUpperCase();
+    const action = typeof frame.action === 'string'
+      ? frame.action.toUpperCase()
+      : frame.action ? JSON.stringify(frame.action) : 'READY';
     const attacker = frame.player || 'Player';
     const target = this._getTarget(attacker);
     const detailEl = this._elements.detailEl;
@@ -583,7 +585,7 @@ class CombatRetroJrpgSceneRenderer {
   }
 
   _resolveMaxHealth() {
-    let max = 100;
+    let max = 0;
     const frames = this._matchData.frames || [];
 
     frames.forEach((frame) => {

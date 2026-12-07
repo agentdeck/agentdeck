@@ -42,7 +42,7 @@ To generate a first-draft sidecar from a recorded match, use
 `MatchCurator`:
 
 ```bash
-python examples/replay_curate_match.py viewer/matches/fixed-damage-01-flashlite-ao-collapse-vs-flash-ao.json
+python examples/replay_curate_match.py viewer/matches/study-fd-01-s0-failure-flashlite-ao-vs-gpt4omini.json
 ```
 
 If a canonical `*.meta.json` sidecar already exists, the example writes

@@ -1,5 +1,8 @@
 name: CI
 
+permissions:
+  contents: read
+
 on:
   push:
     branches: ['**']
@@ -8,11 +11,18 @@ on:
 
 jobs:
   tests:
-    name: Tests (Python ${{ matrix.python-version }})
-    runs-on: ubuntu-latest
+    name: Tests (${{ matrix.os }}, Python ${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
     strategy:
+      fail-fast: false
       matrix:
-        python-version: ['3.10', '3.11']
+        os: [ubuntu-22.04]
+        python-version: ['3.11', '3.12', '3.13', '3.14', '3.15']
+        include:
+          - os: windows-2025
+            python-version: '3.11'
+          - os: macos-15
+            python-version: '3.11'
 
     steps:
       - name: Checkout code
@@ -33,7 +43,7 @@ jobs:
           pytest tests/ -v --tb=short --cov=src/agentdeck --cov-report=xml --cov-report=term --cov-fail-under=75
 
       - name: Upload coverage to Codecov
-        if: matrix.python-version == '3.11'
+        if: matrix.python-version == '3.11' && matrix.os == 'ubuntu-22.04'
         uses: codecov/codecov-action@v7
         with:
           file: ./coverage.xml
@@ -67,13 +77,10 @@ jobs:
 
       - name: Run mypy (type check)
         run: |
-          # Note: existing type debt is tracked separately from the launch gate.
-          # Errors are displayed but don't block CI while strict typing is phased in.
-          # Goal: Fix incrementally in v0.1.x releases
-          mypy src/agentdeck --no-error-summary --no-pretty || true
+          mypy src/agentdeck --no-error-summary --no-pretty
 
   dependency-check:
-    name: Dependency Audit
+    name: Core installation and dependency audit
     runs-on: ubuntu-latest
 
     steps:
@@ -94,9 +101,12 @@ jobs:
         run: |
           python -c "import agentdeck; print(f'AgentDeck v{agentdeck.__version__} imported successfully')"
 
-      - name: Install dev dependencies
+      - name: Audit every locked portable provider closure
         run: |
-          pip install -e ".[dev]"
+          python -m pip install pip-audit
+          python -m pip_audit --no-deps --disable-pip -r packaging/locks/linux-x86_64-glibc.txt
+          python -m pip_audit --no-deps --disable-pip -r packaging/locks/windows-x86_64.txt
+          python -m pip_audit --no-deps --disable-pip -r packaging/locks/macos-arm64.txt
 
       - name: Run basic smoke tests
         run: |

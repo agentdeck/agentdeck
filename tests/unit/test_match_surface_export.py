@@ -14,6 +14,22 @@ sys.path.insert(0, str(REPO_ROOT))
 from scripts.match_surface_export import export_record  # noqa: E402
 
 
+@pytest.mark.parametrize("turn", [True, 1.9, "1"])
+def test_export_rejects_coercible_non_integer_highlight_turn(tmp_path, turn):
+    record_path = _write_record(tmp_path)
+    sidecar_dir = _write_sidecar(
+        tmp_path,
+        {
+            "version": 1,
+            "subtitle": "test",
+            "synopsis": "test",
+            "highlights": [{"turn": turn, "label": "test"}],
+        },
+    )
+    with pytest.raises(ValueError, match="integer turn"):
+        export_record(record_path, tmp_path / "surface", sidecar_dir)
+
+
 def _record_payload() -> dict:
     return {
         "schema_version": "2.0",
@@ -159,6 +175,16 @@ def test_export_record_rejects_legacy_schema(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError, match="Recorder 2.0 record"):
         export_record(record_path, tmp_path / "surface")
+
+
+def test_export_cannot_publish_a_document_that_silently_dropped_a_frame(tmp_path):
+    payload = _record_payload()
+    del payload["events"][0]["data"]["state_before"]
+    record_path = _write_record(tmp_path, payload)
+    output = tmp_path / "surface"
+    with pytest.raises(RuntimeError, match="frame"):
+        export_record(record_path, output)
+    assert not list(output.glob("*.json"))
 
 
 def test_export_record_rejects_highlight_without_matching_frame(tmp_path: Path) -> None:

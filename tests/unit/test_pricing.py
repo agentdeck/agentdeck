@@ -104,6 +104,16 @@ def test_get_model_pricing_uses_provider_default():
     assert output_cost == expected["output_cost_per_million"]
 
 
+def test_gpt41_mini_snapshot_retains_explicit_model_tariff():
+    """A dated Mini identity must not silently use the larger provider default."""
+    model = "gpt-4.1-mini-2025-04-14"
+    assert pricing.get_model_pricing("openai", model) == (0.4, 1.6)
+    cost, basis = pricing._estimate_cost("openai", model, 1000, 100)
+    assert cost == pytest.approx(0.00056)
+    assert basis["rate_source"] == "model"
+    assert basis["tariff_model"] == model
+
+
 @pytest.mark.parametrize(
     ("model", "expected"),
     [
@@ -114,6 +124,61 @@ def test_get_model_pricing_uses_provider_default():
 def test_current_claude_5_models_have_explicit_pricing(model, expected):
     """Current Claude IDs must never settle through missing-pricing fallback."""
     assert pricing.get_model_pricing("anthropic", model) == expected
+
+
+@pytest.mark.parametrize(
+    ("provider", "model", "expected"),
+    [
+        ("openai", "gpt-6-luna", (0.10, 0.50)),
+        ("openai", "gpt-6-astra", (10.0, 50.0)),
+        ("openai", "gpt-6.1-sol", (2.0, 10.0)),
+        ("openai", "gpt-6.1-terra", (1.0, 5.0)),
+        ("openai", "chat-latest", (5.0, 30.0)),
+        ("openai", "gpt-5.3-codex", (1.75, 14.0)),
+        ("openai", "gpt-4o-mini-2024-07-18", (0.15, 0.60)),
+        ("anthropic", "claude-fable-5-1", (10.0, 50.0)),
+        ("anthropic", "claude-opus-5-5", (4.0, 20.0)),
+        ("anthropic", "claude-sonnet-5-5", (2.0, 10.0)),
+        ("anthropic", "claude-haiku-5-5", (0.10, 0.50)),
+        ("anthropic", "claude-opus-4-6", (5.0, 25.0)),
+        ("anthropic", "claude-sonnet-4-6", (3.0, 15.0)),
+        ("anthropic", "claude-haiku-4-5", (1.0, 5.0)),
+        ("anthropic", "claude-opus-4-1-20250805", (15.0, 75.0)),
+        ("google", "gemini-4-argon", (2.0, 10.0)),
+        ("google", "gemini-4-argon-cyber-permissive", (4.0, 20.0)),
+        ("google", "gemini-3.8-flash-cyber", (1.5, 7.5)),
+        ("google", "gemini-3.8-flash", (0.75, 3.75)),
+        ("google", "gemini-3.5-flash", (1.50, 9.0)),
+        ("google", "gemini-3.5-flash-lite", (0.30, 2.50)),
+        ("google", "gemini-3.1-pro-preview", (2.0, 12.0)),
+        ("google", "gemini-2.5-flash-lite", (0.10, 0.40)),
+        ("google", "gemini-2.0-flash", (0.15, 0.60)),
+    ],
+)
+def test_catalogued_api_ids_do_not_use_provider_fallback(provider, model, expected, monkeypatch):
+    """A fallback can look plausible, especially when it equals a known rate."""
+    provider_data = pricing.load_pricing_data()[provider]
+    monkeypatch.setitem(
+        provider_data,
+        "_default",
+        {"input_cost_per_million": 999.0, "output_cost_per_million": 999.0},
+    )
+
+    assert pricing.get_model_pricing(provider, model) == expected
+
+
+def test_luna_base_cost_uses_its_tariff_instead_of_generic_openai_pricing():
+    """A small uncached text workload must not inherit the $2/$8 fallback."""
+    assert pricing.calculate_cost("openai", "gpt-6-luna", 10_000, 500) == pytest.approx(0.00125)
+
+
+def test_gemini_20_flash_cost_uses_vertex_tariff():
+    """GeminiPlayer bills through Vertex, whose rate differs from Developer API."""
+    cost, basis = pricing._estimate_cost("google", "gemini-2.0-flash", 10_000, 500)
+
+    assert cost == pytest.approx(0.0018)
+    assert basis["rate_source"] == "model"
+    assert basis["tariff_model"] == "gemini-2.0-flash"
 
 
 def test_calculate_cost_returns_zero_and_warns_for_unknown_provider(caplog):

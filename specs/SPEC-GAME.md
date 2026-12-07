@@ -1,10 +1,10 @@
-# SPEC-GAME: Game Author Contract v0.10.0
+# SPEC-GAME: Game Author Contract v0.12.0
 
 > Status: Final
-> Version: 0.10.0
-> Last Updated: 2026-09-03
+> Version: 0.12.0
+> Last Updated: 2026-11-02
 > Base Version: 0.6.0 (Final)
-> Implementation: ✅ Complete (Phase 6-8 compliance verified)
+> Implementation: Implemented
 > Review State: Consensus-approved
 > Audience: Game authors, framework contributors, researcher tool builders
 
@@ -14,7 +14,7 @@
 - Provide a common language for researchers, renderer authors, and recorder tooling to inspect game outcomes.
 
 ## 2. Scope & Philosophy Alignment
-- Upholds `AGENTS.md` §2.1 modularity: Games own rules and state; console orchestrates without interpreting mechanics.
+- Upholds `SPEC.md` §3.2 separation of concerns: Games own rules and state; console orchestrates without interpreting mechanics.
 - Reinforces `SPEC.md` §2.4 reproducibility: deterministic RNG flow, serialisable state snapshots, and replay parity.
 - Applies lean authoring guidance from `GUIDELINES.md` §2c: concise contracts, numbered invariants, examples grounded in state machines.
 - Non-goals: Turn loop mechanics (moved to mechanic-specific specs), player decision parsing (`SPEC-PLAYER.md`), renderer formatting details (`SPEC-RENDERER.md`).
@@ -30,6 +30,13 @@
 
 ## 4. Public API
 
+### mechanic -> str
+- Role: Stable slug naming the execution mechanic represented in canonical gameplay events.
+- Default: `"custom"` for a direct `Game` subclass; stock mechanic bases provide their own slug, such as `"turn_based"`.
+- MUST: Be a non-empty string. Authors of a custom mechanic SHOULD override the generic default with a stable, descriptive slug such as `"simultaneous"`.
+- MUST NOT: Claim a stock mechanic when `run()` implements materially different scheduling or resolution semantics.
+- NOTE: This is execution provenance, not a request for Console to interpret or dispatch by mechanic name.
+
 ### instructions -> str
 - Role: Canonical description of rules, objectives, and research notes.
 - Return: Plain string suitable for docs, lobby UIs, or researcher tooling (may be empty).
@@ -41,6 +48,10 @@
 - Return: List of action identifiers (e.g., `["ATTACK", "POTION", "FLEE"]`).
 - MUST: Return all actions that players may legally attempt during gameplay.
 - Usage: Console binds this to action controllers during match setup via `controller.bind_game(game)`.
+
+### targeted_actions -> List[str]
+
+The Game may declare which of its `allowed_actions` require a Player-declared target. The default is an empty list. A Game that opts in supplies eligible target identities through its view and enforces their legality against the current state before applying the action. A successfully parsed targeted action carries the exact declared string in `ActionResult.metadata["target"]`. The built-in response formats for these actions are specified in [SPEC-CONTROLLER §5.3](SPEC-CONTROLLER.md).
 
 ### setup(players: List[str], seed: int) -> Dict[str, Any]
 - Accept: Ordered player roster as negotiated by the console.
@@ -213,7 +224,6 @@ class ParseFailurePolicy(Enum):
 Games SHOULD use these canonical outcomes when deciding how to handle controller parsing failures.
 
 ### on_action_parse_failure(self, player_name: str, error: ActionParseError, turn_context: TurnContext) -> ParseFailurePolicy *(new in v0.6.0)*
-- A single-player Game MUST explicitly override this policy hook; inherited FORFEIT requires an opponent. Use ABORT_MATCH when an invalid response should stop the batch after preserving its Record.
 - Accept: failing `player_name`, structured `ActionParseError` (with embedded `ParseResult`), and immutable `TurnContext` snapshot.
 - Default implementation: return `ParseFailurePolicy.FORFEIT` so the opponent wins and the match continues.
 - Games MAY override to implement domain-specific policies (skip turn, forfeit, retry once).
@@ -320,7 +330,7 @@ prompt player → `parse_conclusion()` → `on_conclusion_received()` → emit P
 MATCH_END.
 
 ### on_handshake_complete(game_state, player, handshake_result) -> Dict[str, Any] *(new in v0.7.0)*
-- **Role**: Process handshake metadata after successful validation and MATCH_START, before gameplay.
+- **Role**: Process handshake metadata after successful validation, before MATCH_START.
 - Accept: Initial `game_state` (from `setup`), player name, `HandshakeResult` from controller.
 - Perform: Extract and store metadata (e.g., persona, initial strategy) into state.
 - Return: Updated JSON-serializable dict.
@@ -405,7 +415,7 @@ def on_handshake_complete(self, game_state, player, handshake_result):
 
 ### 5.6 Handshake Template (HT)
 15. **HT1**: Games MUST provide `default_handshake_template` property. Console MUST run handshake before turn 1 using this template (or player override).
-16. **HT2**: Handshake template SHOULD include game instructions, rules, and expected response format. LLM uses this for onboarding before gameplay begins.
+16. **HT2**: Handshake template SHOULD include game instructions, participant identity (`{player_name}`) and the expected acknowledgement format. If it includes gameplay response instructions, it SHOULD distinguish them explicitly from the response required now. The native Player provides identity; the Game owns the mapping from identity to any role, private objective or information boundary. Common `instructions` SHOULD apply to every recipient; selecting a template does not make shared text participant-specific.
 17. **HT3**: When handshake acknowledgement fails validation, console MUST abort match. Games cannot opt-out of handshake validation.
 
 ### 5.7 Information Visibility (IV)
@@ -424,28 +434,29 @@ def on_handshake_complete(self, game_state, player, handshake_result):
 ### 5.9 Mechanic Execution (ME)
 27. **ME1**: `run(runtime, players)` MUST be the only entry point used by the console. Games MUST treat `runtime` as the exclusive gateway for event emission, recorder writes, RNG usage, parse-failure handling, and state validation.
 28. **ME2**: Games inheriting the stock mechanic classes (e.g., `TurnBasedGame`) MUST NOT override `run()` unless implementing a fundamentally new execution model. Authors creating custom mechanics MUST document behaviour and reference the relevant mechanic spec.
-29. **ME3**: Every successful player decision MUST result in a call to `runtime.record_turn(...)` (even if the action later fails validation). Every action or round MUST emit at least one `GAMEPLAY` event through `runtime.emit_event(...)`.
+29. **ME3**: Every successful Player decision MUST be captured through the runtime canonical recording API even if later application fails. Sequential mechanics use `record_turn`; simultaneous mechanics use `record_decision` before collecting another Player and `record_phase_resolution` only after joint commit, per `SPEC-GAME-MECHANIC-SIMULTANEOUS`. A decision and a state transition need not be the same fact.
 30. **ME4**: `run()` MUST return a JSON-serialisable final state and MUST signal truncation via the boolean flag when runtime’s `max_turns` limit or a mechanic-level termination triggers.
 31. **ME5**: `run()` MUST propagate unhandled exceptions; runtime/console attach `match_context` metadata for logging and replay. Mechanics MAY raise domain-specific exceptions, but they MUST include the acting player/turn in the error message for diagnostics.
+32. **ME6**: Canonical `GAMEPLAY` events MUST carry the Game's effective `mechanic` slug. A custom `run()` that keeps the default `"custom"` remains honest but less specific; it MUST NOT be recorded as `"turn_based"` merely because `record_turn()` is reused.
 
 ### 5.10 Hook Stability (HS) — *New in v0.7.0*
-32. **HS1**: Default implementations of all hooks MUST return unchanged inputs (game_state) or None.
-33. **HS2**: Game-level conclusion hooks MUST default to no-op behavior (return None, do not mutate state) so games remain compatible when conclusion policies are enabled.
-34. **HS3**: Default hook implementations MUST NOT mutate provided state dictionaries.
-35. **HS4**: Hook additions in minor versions MUST NOT change behavior of existing games (e.g., FixedDamageGame).
-36. **HS5**: Every new hook MUST include regression test proving FixedDamageGame produces identical results.
+33. **HS1**: Default implementations of all hooks MUST return unchanged inputs (game_state) or None.
+34. **HS2**: Game-level conclusion hooks MUST default to no-op behavior (return None, do not mutate state) so games remain compatible when conclusion policies are enabled.
+35. **HS3**: Default hook implementations MUST NOT mutate provided state dictionaries.
+36. **HS4**: Hook additions in minor versions MUST NOT change behavior of existing games (e.g., FixedDamageGame).
+37. **HS5**: Every new hook MUST include regression test proving FixedDamageGame produces identical results.
 
 ### 5.11 Lifecycle Hooks (LH) — *New in v0.7.0*
-37. **LH1**: `on_handshake_complete()` MUST be called after successful handshake validation and after MATCH_START, before any turn or `game.run()` delegation.
-38. **LH2**: `on_match_forfeited()` MUST be called after forfeit decision, before MATCH_END event, with emitter still bound.
-39. **LH3**: `requires_conclusion()` MUST be called after `status.is_over == True` and only when the Console conclusion policy is enabled.
-40. **LH4**: Game-specific conclusion handling (prompt + `on_conclusion_received`) MUST only execute if `requires_conclusion()` returns a player included in the policy-selected conclusion set.
-41. **LH5**: Games MUST NOT call conclusion hooks directly; Console/TurnLoop orchestrates lifecycle.
+38. **LH1**: `on_handshake_complete()` MUST be called after successful handshake validation and after MATCH_START, before any turn or `game.run()` delegation.
+39. **LH2**: `on_match_forfeited()` MUST be called after forfeit decision, before MATCH_END event, with emitter still bound.
+40. **LH3**: `requires_conclusion()` MUST be called after `status.is_over == True` and only when the Console conclusion policy is enabled.
+41. **LH4**: Game-specific conclusion handling (prompt + `on_conclusion_received`) MUST only execute if `requires_conclusion()` returns a player included in the policy-selected conclusion set.
+42. **LH5**: Games MUST NOT call conclusion hooks directly; Console/TurnLoop orchestrates lifecycle.
 
 ### 5.12 Typed Contracts (TC) — *New in v0.7.0*
-42. **TC1**: `HandshakeResult.metadata` MUST always be a dict (never None), enabling safe access without defensive checks.
-43. **TC2**: Games receiving `HandshakeResult` MAY assume `metadata` field exists and is dict-like.
-44. **TC3**: Controllers producing `HandshakeResult` MUST populate `metadata` field (empty dict if no metadata).
+43. **TC1**: `HandshakeResult.metadata` MUST always be a dict (never None), enabling safe access without defensive checks.
+44. **TC2**: Games receiving `HandshakeResult` MAY assume `metadata` field exists and is dict-like.
+45. **TC3**: Controllers producing `HandshakeResult` MUST populate `metadata` field (empty dict if no metadata).
 
 ### 5.13 Execution Identity (EI) — *New in v0.8.0*
 
@@ -566,7 +577,7 @@ class TutorialGame(Game):
   - Required property on `Game` returning a template string.
   - Used when player doesn't provide custom `handshake_template`.
   - Should contain game instructions, rules, and response format.
-  - Example: `"{game_instructions}\n\n{controller_format}\n\n{handshake_controller_format}"`
+  - Example: `"Your participant name is {player_name}.\n\n{game_instructions}\n\n{player_instructions}\n\nWhen gameplay begins, use this response format:\n{controller_format}\n\nFor this initial acknowledgement:\n{handshake_controller_format}"`
   - Rationale: Front-loading instructions in handshake reduces token cost in turn prompts (LLM remembers via conversation history).
 
 ## 9. Testing Strategy
@@ -632,3 +643,31 @@ class TutorialGame(Game):
 - `specs/SPEC-RENDERER.md`
 - `specs/SPEC-GAME-CRITIQUES.md`
 - `specs/SPEC-GAME-MECHANIC-TURN-BASED.md`
+
+## Simultaneous Game composition
+
+`SimultaneousGame` is a stock alternative to `TurnBasedGame`. Authors provide
+`resolve_actions(state, actions, *, rng)` in place of a single-actor `update`;
+the base remains constructible without an unused `update` implementation.
+`SimultaneousLoop.run_phase` supports ordinary Python composition inside
+`Game.run` using one helper for one- and multiple-Player phases. The helper
+owns infrastructure; Games own participant selection, filtered views, joint
+rules and terminal status. Exact APIs, skip-as-None behavior, failure policies
+and evidence guarantees are defined in `SPEC-GAME-MECHANIC-SIMULTANEOUS`.
+The stock simultaneous parse-failure policy is ABORT_MATCH; FORFEIT is supported
+only for a complete match roster of exactly two Players. Sequential defaults
+remain unchanged.
+
+
+## Static teams and scoped results
+
+The additive [SPEC-TEAMS](SPEC-TEAMS.md) contract governs Game-owned fixed teams, `GameStatus.team_outcomes`, and canonical `metadata.match.team_outcomes`. Team results remain separate from scalar Player winners. Consumers must preserve the declared scope through failure, replay and presentation, and must not infer individual wins/losses or a draw from team-only results. Historical Records without this declaration retain their existing behavior.
+## Checkpoint support declaration
+
+A concrete Game may declare `CHECKPOINT_SUPPORT = "canonical-state-v1"` under
+`SPEC-CHECKPOINT`. The declaration promises that canonical JSON state contains
+all mutable match state, `describe()` covers all configuration, randomness uses
+the supplied RNG, and hooks have no external effects needing recovery. The Game
+retains the built-in `TurnBasedGame.run`; custom mechanics are unsupported.
+Subclasses must explicitly redeclare support. Source fingerprints identify their
+reported scope; author-declared dependency closures remain the author's duty.

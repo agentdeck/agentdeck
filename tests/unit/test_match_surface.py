@@ -27,6 +27,117 @@ class MockPlayer:
         return {"name": self.name, "type": "MockPlayer"}
 
 
+def test_surface_preserves_explicit_incomplete_recording_coverage():
+    from agentdeck.core.usage import UsageAccumulator
+
+    coverage = UsageAccumulator().summary(complete=False)
+    result = MatchResult(
+        winner=None,
+        final_state={},
+        events=[],
+        seed=42,
+        metadata={"usage_coverage": coverage, "cost_status": "unknown"},
+    )
+    sink = InMemorySink()
+    projector = MatchSurfaceProjector(sink=sink)
+    projector.on_match_start(MockGame(), [], "match-incomplete")
+    projector.on_match_end(result)
+
+    assert sink.document["economics"]["coverage"] == coverage
+    assert sink.document["match"]["metadata"]["usage_coverage"] == coverage
+    assert sink.document["match"]["metadata"]["cost_status"] == "unknown"
+    sink.document["economics"]["coverage"]["calls"]["stream_complete"] = True
+    assert coverage["calls"]["stream_complete"] is False
+
+
+def _observed_call(call_id, *, player="Alice", cost=0.1, tokens=10, latency=10):
+    return {
+        "player": player,
+        "usage_info": {
+            "call_id": call_id,
+            "cost": cost,
+            "tokens": tokens,
+            "latency_ms": latency,
+            # A structured estimate has a separate basis; scalar projection
+            # must preserve the recorded charge instead of repricing it.
+            "cost_estimate": {"status": "known", "total_usd": 999, "known_subtotal_usd": 999},
+        },
+        "provider_call": {
+            "match_id": "match-1",
+            "player": player,
+            "call_id": call_id,
+            "attempts": [{"outcome": "completed", "sdk_request": {}}],
+        },
+    }
+
+
+def test_surface_all_phase_economics_share_identity_and_live_progress():
+    sink = InMemorySink()
+    projector = MatchSurfaceProjector(sink=sink)
+    projector.on_match_start(MockGame(), [], "match-1")
+    handshake = Event("player_handshake_complete", _observed_call("h"), {"match_id": "match-1"})
+    projector.on_player_handshake_complete(handshake)
+    assert projector.document["economics"]["total_calls"] == 1
+    assert projector.document["economics"]["total_cost"] == pytest.approx(0.1)
+
+    turn = _gameplay_event()
+    turn.data["interaction"].update(_observed_call("t", cost=0.2, tokens=20, latency=20))
+    projector.on_player_action_parse_failed(turn)
+    projector.on_gameplay(turn)
+    assert projector.document["economics"]["total_calls"] == 2
+    assert projector.document["economics"]["total_cost"] == pytest.approx(0.3)
+    projector.on_player_conclusion(
+        Event("player_conclusion", _observed_call("c", cost=0.3, tokens=30, latency=30), {})
+    )
+    # Equal local call IDs from different Players remain distinct.
+    projector.on_player_handshake_complete(
+        Event(
+            "player_handshake_complete",
+            _observed_call("h", player="Bob", cost=0.4, tokens=40, latency=40),
+            {},
+        )
+    )
+    projector.on_match_end(MatchResult(None, {}, [], seed=42, metadata={}))
+    economics = sink.document["economics"]
+    assert economics["scope"] == "match_all_phases"
+    assert economics["total_calls"] == 4
+    assert economics["total_tokens"] == 100
+    assert economics["total_latency_ms"] == 100
+    assert economics["total_cost"] == pytest.approx(1.0)
+    assert economics["known_total_cost"] == pytest.approx(1.0)
+    assert economics["coverage"]["cost"]["total_usd"] == 4 * 999
+    assert sink.document["frames"][0]["economics"]["cost"] == 0.2
+
+
+@pytest.mark.parametrize("returned_usage", [False, True])
+def test_surface_failed_dispatch_preserves_known_subtotal_and_deduplicates_terminal(returned_usage):
+    sink = InMemorySink()
+    projector = MatchSurfaceProjector(sink=sink)
+    projector.on_match_start(MockGame(), [], "match-1")
+    projector.on_player_handshake_complete(
+        Event("player_handshake_complete", _observed_call("h"), {})
+    )
+    failed = _observed_call("failed", cost=0.2, tokens=20, latency=20)
+    failed["provider_call"]["attempts"].insert(
+        0, {"outcome": "failed", "sdk_request": {"method": "create"}}
+    )
+    if not returned_usage:
+        failed["usage_info"] = None
+        failed["provider_call"]["attempts"].pop()
+    projector.on_player_action_parse_failed(Event("player_action_parse_failed", failed, {}))
+    projector.on_match_end(
+        MatchResult(
+            None, {}, [], seed=42, metadata={"failed_provider_response": failed, "cost": None}
+        )
+    )
+    economics = sink.document["economics"]
+    assert economics["total_calls"] == 2
+    assert economics["total_cost"] is None
+    assert economics["total_tokens"] is None
+    assert economics["total_latency_ms"] is None
+    assert economics["known_total_cost"] == pytest.approx(0.3 if returned_usage else 0.1)
+
+
 def _gameplay_event() -> Event:
     return Event(
         type="gameplay",

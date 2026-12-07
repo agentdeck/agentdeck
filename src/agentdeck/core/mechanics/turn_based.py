@@ -35,7 +35,7 @@ from ..types import ActionResult, Event, TurnContext
 if TYPE_CHECKING:
     from ..base.player import Player
     from ..match_runtime import MatchRuntime
-    from ..session import MatchContext
+    from ..types import MatchContext
     from ..types import RandomGenerator
 
 
@@ -84,6 +84,10 @@ class TurnBasedGame(Game):
 
     Example:
         >>> class MyGame(TurnBasedGame):
+        ...     instructions = "Choose WAIT."
+        ...     allowed_actions = ["WAIT"]
+        ...     default_handshake_template = "{game_instructions}\\n{handshake_controller_format}"
+        ...
         ...     def setup(self, players, seed):
         ...         return {"health": {p: 100 for p in players}, "seed": seed}
         ...
@@ -100,6 +104,11 @@ class TurnBasedGame(Game):
 
     See SPEC-GAME-MECHANIC-TURN-BASED.md §4.1 for complete contract.
     """
+
+    @property
+    def mechanic(self) -> str:
+        """Canonical provenance slug for the stock sequential mechanic."""
+        return "turn_based"
 
     def run(
         self,
@@ -143,7 +152,7 @@ class TurnBasedGame(Game):
         player_names: List[str],
         *,
         rng: RandomGenerator,
-        match_context: MatchContext,
+        match_context: MatchRuntime,
     ) -> str:
         """
         Return acting player name for the next turn (defaults to round-robin).
@@ -244,7 +253,7 @@ class TurnLoop:
 
     def __init__(
         self,
-        game: Game,
+        game: TurnBasedGame,
         runtime: MatchRuntime,
         players: List[Player],
     ) -> None:
@@ -306,29 +315,25 @@ class TurnLoop:
         emitter = GameEventEmitter(
             self.runtime._console.event_bus,  # Access via runtime's console
             self.runtime.match_id,
+            dispatch=self.runtime.emit_event,
         )
+        previous_factory = self.game.event_factory
+        previous_emitter = self.game.event_emitter
         self.game.bind_event_factory(self.event_factory)
         self.game.bind_event_emitter(emitter)
 
         state: Dict[str, Any] = {}
         try:
-            state = (
-                copy.deepcopy(self.runtime.initial_state)
-                if getattr(self.runtime, "initial_state", None) is not None
-                else None
-            ) or {}
-
-            if not state:
+            initial_state = self.runtime.initial_state
+            if initial_state is None:
                 # TL1: Deterministic Setup - fork RNG before game.setup()
                 setup_rng = self.runtime.fork_rng("setup")
+                assert setup_rng.seed is not None
                 try:
                     state = self.game.setup(self.player_names, seed=setup_rng.seed)
                 except Exception as e:
-                    raise RuntimeError(
-                        f"Error in {self.game.__class__.__name__}.setup(). "
-                        f"turn_number=0, player_name=unknown, "
-                        f"match_id={self.runtime.match_id}"
-                    ) from e
+                    self._annotate_error(e, turn_number=0, player="unknown")
+                    raise
 
                 # Type check: setup() must return a dict
                 if not isinstance(state, dict):
@@ -339,6 +344,8 @@ class TurnLoop:
                         f"match_id={self.runtime.match_id}"
                     )
 
+            else:
+                state = copy.deepcopy(initial_state)
             state.setdefault("_turn_count", 1)
             events: List[Event] = []
 
@@ -357,10 +364,8 @@ class TurnLoop:
                 except Exception as e:
                     turn_num = state.get("_turn_count", "unknown")
                     # TL5: Include match_id in exception messages
-                    raise RuntimeError(
-                        f"Error in {self.game.__class__.__name__}.status() at turn {turn_num}. "
-                        f"player_name=unknown, match_id={self.runtime.match_id}"
-                    ) from e
+                    self._annotate_error(e, turn_number=turn_num, player="unknown")
+                    raise
 
                 if status.is_over:
                     break
@@ -369,6 +374,7 @@ class TurnLoop:
                 turn_state = self._execute_turn(state)
                 state = turn_state.final_state
                 events.extend(turn_state.events)
+                self.runtime.checkpoint(state)
             else:
                 # Loop exited because we hit max_turns (not via break)
                 truncated = True
@@ -391,10 +397,18 @@ class TurnLoop:
             )
             forfeit_error.forfeit_state = updated_state
             raise
+        except Exception as error:
+            if not hasattr(error, "match_context"):
+                self._annotate_error(
+                    error,
+                    turn_number=(state or {}).get("_turn_count", 0),
+                    player=getattr(self, "_active_player", "unknown"),
+                )
+            raise
         finally:
             # TL6: Restore bindings even if mechanics raise (MR6)
-            self.game.bind_event_factory(None)
-            self.game.bind_event_emitter(None)
+            self.game.bind_event_factory(previous_factory)
+            self.game.bind_event_emitter(previous_emitter)
             emitter.clear_phase_index()
 
     # ------------------------------------------------------------------
@@ -462,6 +476,8 @@ class TurnLoop:
             match_context=self.runtime,
         )
 
+        self._active_player = current_player_name
+
         # Set phase index for event emitter
         if self.game.event_emitter is not None:
             self.game.event_emitter.set_phase_index(turn_index)
@@ -490,11 +506,8 @@ class TurnLoop:
             player_view = self.game.get_view(state_copy_for_view, current_player_name)
         except Exception as e:
             # TL5: Include match_id in exception messages
-            raise RuntimeError(
-                f"Error in {self.game.__class__.__name__}.get_view() for player {current_player_name} "
-                f"during turn {turn_number}. player_name={current_player_name}, "
-                f"match_id={self.runtime.match_id}"
-            ) from e
+            self._annotate_error(e, turn_number=turn_number, player=current_player_name)
+            raise
 
         # Build TurnContext (TL6)
         turn_rng_label = f"turn-{turn_number}-{current_player_name}"
@@ -508,6 +521,13 @@ class TurnLoop:
             rng_seed=turn_rng.seed,
             rng_label=turn_rng_label,
         )
+
+        self.game.on_turn_start(turn_ctx)
+
+        from ..interaction import resolve_turn_interaction
+
+        interaction = resolve_turn_interaction(self.game, player_obj, player_view, turn_ctx)
+        interaction_kwargs = {"interaction": interaction} if interaction is not None else {}
 
         # Get player action (via console helper - maintains existing interface)
         # NOTE (TL3): Ideally this would go through runtime.get_player_action() instead
@@ -523,6 +543,7 @@ class TurnLoop:
                 player_obj,
                 self.game,
                 turn_context=turn_ctx,
+                **interaction_kwargs,
             )
         except (MatchAbortedError, MatchForfeitedError) as e:
             # Copy current state into error before re-raising (PF4 compliance)
@@ -534,8 +555,36 @@ class TurnLoop:
             raise
 
         # Apply action via game.update with RNG fork
-        updated_state = self._apply_action(adapter, current_player_name, action, turn_rng)
-        final_state = adapter.commit(updated_state)
+        skipped = bool((action.metadata or {}).get("_skip_turn"))
+        try:
+            updated_state = (
+                adapter.working
+                if skipped
+                else self._apply_action(adapter, current_player_name, action, turn_rng)
+            )
+            final_state = adapter.commit(updated_state)
+        except (Exception, KeyboardInterrupt) as error:
+            # The response was acquired successfully even though its transition
+            # could not be committed. Preserve that evidence without publishing
+            # a partially mutated working state as a successful transition.
+            self._annotate_error(error, turn_number=turn_number, player=current_player_name)
+            turn_ctx.duration = time.time() - turn_start
+            action.metadata = dict(action.metadata or {})
+            action.metadata["application_error"] = {
+                "type": type(error).__name__,
+                "message": str(error),
+                "committed": False,
+                "state_snapshot": "last_committed",
+            }
+            action.metadata["turn_context"] = turn_ctx.to_dict()
+            self.runtime.record_turn(
+                player=current_player_name,
+                state_before=adapter.before,
+                state_after=adapter.before,
+                action=action,
+                turn_context=turn_ctx,
+            )
+            raise
 
         # Defensively restore mechanic-owned bookkeeping keys if game.update()
         # returned a fresh dict that dropped them. Authors should preserve these
@@ -577,7 +626,9 @@ class TurnLoop:
         )
 
         # Get custom events from game (TL6)
-        custom_events = self.game.get_events(adapter.before, current_player_name, action)
+        custom_events = (
+            [] if skipped else self.game.get_events(adapter.before, current_player_name, action)
+        )
         turn_events: List[Event] = []
         if custom_events:
             # TL6: Validate JSON-serializability of custom events
@@ -595,17 +646,18 @@ class TurnLoop:
 
         # Emit custom events via runtime (TL3)
         for event in custom_events or []:
-            self.runtime.emit_event(event.type, **event.data)
+            event_payload = dict(event.data)
+            event_payload.setdefault("phase_index", turn_index)
+            event_payload.setdefault("match_id", self.runtime.match_id)
+            self.runtime.emit_event(event.type, **event_payload)
 
         # Check game status
         try:
             status = self.game.status(final_state)
         except Exception as e:
             # TL5: Include match_id in exception messages
-            raise RuntimeError(
-                f"Error in {self.game.__class__.__name__}.status() after turn {turn_number}. "
-                f"player_name={current_player_name}, match_id={self.runtime.match_id}"
-            ) from e
+            self._annotate_error(e, turn_number=turn_number, player=current_player_name)
+            raise
 
         # Increment turn counter if game not over
         if not status.is_over:
@@ -614,11 +666,26 @@ class TurnLoop:
             if not isinstance(current_turn_count, int) or current_turn_count < next_turn_count:
                 final_state["_turn_count"] = next_turn_count
 
+        self.game.on_turn_end(turn_ctx, turn_events)
+
         # Clear phase index
         if self.game.event_emitter is not None:
             self.game.event_emitter.clear_phase_index()
 
         return TurnResult(final_state=final_state, events=turn_events)
+
+    def _annotate_error(self, error: BaseException, *, turn_number: Any, player: str) -> None:
+        """Attach execution context without replacing the original domain exception."""
+        context = {
+            "turn_number": turn_number,
+            "player_name": player,
+            "match_id": self.runtime.match_id,
+        }
+        if getattr(error, "match_context", None) == context:
+            return
+        setattr(error, "match_context", context)
+        if hasattr(error, "add_note"):
+            error.add_note(", ".join(f"{key}={value}" for key, value in context.items()))
 
     def _restore_mechanic_keys(
         self,
@@ -690,11 +757,8 @@ class TurnLoop:
                 rng=turn_rng,
             )
         except Exception as e:
-            raise RuntimeError(
-                f"Error in {self.game.__class__.__name__}.update() during turn {turn_num}. "
-                f"player_name={player}, match_id={self.runtime.match_id}, "
-                f"Action: {action.action}"
-            ) from e
+            self._annotate_error(e, turn_number=turn_num, player=player)
+            raise
 
         # Type check: update() must return dict or None (in-place mutation)
         if updated_state is not None and not isinstance(updated_state, dict):
@@ -710,11 +774,8 @@ class TurnLoop:
         try:
             self.runtime.validate_state(state_to_validate)
         except Exception as e:
-            raise ValueError(
-                f"State validation failed after update. "
-                f"turn_number={turn_num}, player_name={player}, "
-                f"match_id={self.runtime.match_id}"
-            ) from e
+            self._annotate_error(e, turn_number=turn_num, player=player)
+            raise
 
         return updated_state
 

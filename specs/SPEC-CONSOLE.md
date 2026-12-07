@@ -1,9 +1,9 @@
 # SPEC-CONSOLE: Execution Engine Contract
 
 > Status: Final
-> Version: 0.12.0
-> Last Updated: 2026-09-04
-> Implementation: Complete
+> Version: 0.15.1
+> Last Updated: 2026-11-01
+> Implementation: Implemented
 > Audience: Core contributors, engine implementers
 
 ## 1. Purpose
@@ -13,7 +13,7 @@
 
 ## 2. Scope & Philosophy Alignment
 - Grounded in `SPEC.md` §2.1: the console is the execution engine inside the AgentDeck "console" metaphor, responsible for turning researcher configuration into running sessions.
-- Follows `AGENTS.md` §2.1 separation of concerns: AgentDeck validates and delegates; the console manages lifecycle, event emission, and turn-by-turn execution.
+- Follows `SPEC.md` §3.2 separation of concerns: AgentDeck validates and delegates; the console manages lifecycle, event emission, and turn-by-turn execution.
 - Reinforces reproducibility mandates from `SPEC.md` §2.4 by deriving deterministic seeds, recording them in ALL observability artifacts, and ensuring replay parity.
 - **Mechanics-Agnostic Principle**: Console orchestrates Game → Player → ActionResult flow without interpreting game semantics, state content, or decision logic. It coordinates execution without making game-logic decisions.
 - Non-goals: researcher-facing API design (`SPEC-AGENTDECK.md`), player/controller contracts (`SPEC-PLAYER.md`), or recorder storage policies (`SPEC-RECORDER.md`).
@@ -182,6 +182,7 @@ Write structured log and emit LOG event.
 **Contract**:
 - Accept: Log message, level, optional player name, match_id, turn_number, extra context dict
 - Perform: Write through to AgentDeckLogger when one is configured
+- Logger severity helpers accept the same optional `extra` mapping. They expose a copied, credential-redacted mapping as `LogRecord.diagnostic_extra`; it cannot overwrite the logger's `log_context` or Python's reserved log record fields. Known credentials are redacted from diagnostic messages and extras before logger or event delivery.
 - Emit: `LOG` event for spectators
 - MUST: Emit `LOG` events even when no logger is configured
 
@@ -279,6 +280,14 @@ does not publish a runtime-selected first actor MUST resolve to the prepared
 ordered-player fallback; missing optional selection metadata MUST NOT fail match
 finalization.
 
+35. **M6** (Cost scope): Match metadata MUST preserve `cost` and each
+`player_costs` value as unavailable when an included provider attempt has unknown
+cost. `known_cost_usd` and `player_known_costs` MUST retain the available estimate
+subtotals for this Match. A known zero remains numeric zero. Cumulative Player
+uncertainty from an earlier Match MUST NOT make a later independently known Match
+cost unavailable. These are base-rate estimates, not provider invoices
+(SPEC-PRICING §7.1).
+
 ### 6.8 Spectator & Recorder Integration (P)
 33. **P1**: MUST subscribe recorder and all spectator instances prior to emitting `SESSION_START`.
 34. **P2**: MUST propagate execution-level spectators supplied during `run` across the entire run and remove them after `BATCH_END`.
@@ -318,19 +327,19 @@ This layered approach prevents silent failures while maintaining separation of c
 
 38. **H1**: MUST raise `NotImplementedError` if a game lacks the required execution interface.
 39. **H2**: MUST raise `TypeError` if player decisions do not return `ActionResult`.
-40. **H3** (Defense in Depth): MUST provide final validation guardrail: raise ValueError if ActionResult.action is None, empty string, or whitespace-only; raise ValueError if ActionResult.success is False but action was not rejected during player pipeline. Rationale: Controller performs primary parsing/validation, Console provides safety net if controller fails silently. Console MUST NOT parse action semantics (e.g., "e2-e4" format) - that is Controller responsibility.
+40. **H3** (Defense in Depth): MUST provide final validation guardrail: raise ValueError if ActionResult.action is None, empty string, or whitespace-only; failed `ParseResult` values MUST already have raised `ActionParseError` in the Player pipeline (`ActionResult` has no `success` field). Rationale: Controller performs primary parsing/validation, Console provides safety net if controller fails silently. Console MUST NOT parse action semantics (e.g., "e2-e4" format) - that is Controller responsibility.
 41. **H4** (Player Order Validation): MUST raise `ValueError` when `game.get_player_order()` returns invalid list: different `Player` instances than input, wrong length, duplicate players, or contains non-Player objects. Error message MUST describe validation failure (e.g., "Game returned player list with 3 players but expected 2" or "Game returned duplicate player: Alice").
 
 ### 6.11 Parallel Execution (PE)
 42. **PE1**: When concurrency > 1, Console MUST create `_MatchWorker` instances that invoke `Player.clone()` for each player and deepcopy the game. Failures MUST surface as `ParallelExecutionError` before any worker starts.
 43. **PE2**: Workers MUST capture dual event streams: sanitised snapshots for recorder parity and replay payloads containing original Player/Game objects. Console MUST replay the latter strictly in match-index order so spectators observe the same payloads as sequential execution.
-44. **PE3**: After each worker completes (sequential or parallel path), Console MUST synchronise aggregate player metrics (e.g., `total_cost`, `total_tokens`, latency samples) from cloned players back to the original instances.
+44. **PE3**: After each worker completes (sequential or parallel path), Console MUST synchronise aggregate player metrics (e.g., `total_cost`, `total_tokens`, latency samples) from cloned players back to the original instances. Cost propagation MUST preserve the nullable complete total, `known_total_cost` subtotal and accumulated uncertainty without duplicating usage inherited by clones. A later known call cannot restore an uncertain cumulative total (SPEC-LLM MA2/CL1).
 45. **PE4**: Console MUST fall back to sequential execution when the game overrides `get_player_order` in a way that may depend on `previous_match_result`, logging a diagnostic message to aid researchers.
 
 ### Execution preparation and failure preservation
 
 - **EP1**: Before invoking a Player response source, Console MUST validate that the effective Game, Player, Controller and Renderer descriptions are JSON-serializable mappings. A descriptor failure MUST name its component and propagate; optional Spectator exception isolation is unchanged.
-- **EP2**: A single-player Game MUST explicitly implement its parse-failure policy instead of inheriting Game's FORFEIT default. Console MUST reject that incompatible inherited policy before Player interaction. No policy is inferred from the Game score or winner field.
+- **EP2**: A single-player Game MUST NOT inherit Game's incompatible FORFEIT policy. Console MUST reject that inherited policy before Player interaction. A Game with declared teams may inherit the safe ABORT_MATCH policy defined by SPEC-TEAMS; it need not override the hook. Other single-player Games must explicitly implement a compatible policy. No policy is inferred from the Game score or winner field.
 - **EP3**: If a worker fails after MATCH_START, Console MUST preserve its already emitted events and last observed state in a terminal Record marked `outcome=execution_error`, with original exception type/message. It MUST NOT infer a Game action, winner, or response that was not observed. Failure before MATCH_START has no invented Match Record.
 - **EP4**: Unexpected failures MUST propagate with their original type and message after all available worker artifacts are recorded and aggregate usage is reconciled. Cancellation cannot claim to undo dispatched provider calls. A failed slot is not a successful result.
 
@@ -476,3 +485,82 @@ finally:
 - `SPEC-SPECTATOR.md` v1.2.0 (Logger injection contract §5.5 LI1-LI5, spectator lifecycle)
 - `GUIDELINES.md` §4.4 (Public API documentation format)
 - Implementation references: `src/agentdeck/core/console.py`, `src/agentdeck/core/event_bus.py`, `src/agentdeck/core/session.py`, `src/agentdeck/core/turn_loop.py`
+
+## Execution count amendment — approved 2026-10-27
+
+Match metadata preserves decision_count (recorded gameplay occurrences) and turns
+(distinct recorded turn_context.turn_number values). A nonempty sequence with
+missing turn numbers has unknown turns; an empty sequence has zero. Turns need
+not equal decisions for mechanics with simultaneous Players. Mechanic-private
+_turn_count and Game-owned counters are not authoritative completed totals.
+This supersedes the earlier interpretation of M1 for generic Match summaries.
+
+MATCH_START preserves the resolved session execution settings for Recorder:
+max_turns, configured concurrency and ConclusionPolicy. Replay carries the
+original payload and does not substitute current session defaults.
+
+## Simultaneous execution finalization
+
+`SPEC-GAME-MECHANIC-SIMULTANEOUS` defines joint phases without changing Console's
+`Game.run(runtime, players)` entrypoint. Runtime mechanic provenance, rather
+than a Game-class or Game-name check, identifies this execution model even when
+no decisions occur. The existing Player broker remains the sole policy path
+and preserves optional TurnContext.decision_id on parse failures.
+
+For simultaneous execution:
+
+- max_turns limits phase starts, not Player calls; the helper enforces the limit.
+- decision_count still counts GAMEPLAY occurrences, including explicit skipped
+  policy markers. turns still counts distinct observed turn numbers.
+- resolved_phase_count counts PHASE_RESOLVED facts; consumers MUST NOT relabel
+  observed turns as completed joint resolutions.
+- Normal terminal completion records metadata.outcome="completed"; a limit
+  truncation records "truncated". A null winner with either neutral outcome
+  means no winner declared. A custom run returning before terminal status or
+  limit records "incomplete" rather than inventing completion. Generic result text, including Player conclusions,
+  MUST NOT infer a draw. Historical absent-outcome behavior remains unchanged.
+- Collection order remains provenance but MUST NOT invent a first acting Player
+  or first-move advantage.
+  MATCH_START retains its historical provisional roster-order `first_player`
+  field; it does not establish who acted. Final Match metadata supersedes that
+  provisional hint and explicitly clears it for simultaneous execution.
+- Normal execution errors and worker failure artifacts preserve every captured
+  decision and attempt. Final state comes from the latest committed resolution,
+  including a later collection or conclusion failure, never partial mutations.
+  Supplied mechanic failure attribution is retained as `metadata.error_context`
+  (match, phase, turn and Player), without inventing an unobserved response.
+- Stock simultaneous policy defaults to ABORT_MATCH. FORFEIT requires exactly
+  two Players in the complete roster and must not select an arbitrary opponent
+  for a larger roster.
+
+No provider concurrency, hard-kill durability, or new outcome ontology is
+introduced by this integration.
+
+## External execution limits
+
+For every new execution, an external `max_turns` limit reached before terminal
+Game status MUST preserve `truncated_by_max_turns=True` and
+`metadata.outcome="truncated"`, independently of the mechanic. This marker
+describes execution ending without a terminal Game result; consumers MUST NOT
+infer a draw from an absent scalar winner. Reaching terminal Game status on the
+last permitted turn or phase is terminal completion, not limit truncation.
+The same distinction applies in sequential and concurrent execution, progress,
+Record, replay and Conclusion text. Historical Records are not rewritten or
+reclassified using this requirement.
+
+
+## Static teams and scoped results
+
+The additive [SPEC-TEAMS](SPEC-TEAMS.md) contract governs Game-owned fixed teams, `GameStatus.team_outcomes`, and canonical `metadata.match.team_outcomes`. Team results remain separate from scalar Player winners. Consumers must preserve the declared scope through failure, replay and presentation, and must not infer individual wins/losses or a draw from team-only results. Historical Records without this declaration retain their existing behavior.
+## Checkpointed single-Match execution
+
+### `run_checkpointed(game, players, *, checkpoint, resume=False, seed=None) -> MatchResult`
+
+- Execute one supported Match through the ordinary sequential lifecycle, or
+  restore its complete saved boundary under `SPEC-CHECKPOINT` CP1–CP5.
+- Validate component support, source/configuration identity, artifact integrity,
+  and provider custody before new work. Require standard Recorder and concurrency 1.
+- Preserve the original Match/Batch/seed identity and prior Record bytes; write
+  continuation facts to the receiving session's new Record destination.
+- Raise `CheckpointError` for unsupported, incompatible, corrupt, already complete,
+  or unsafe recovery states. No ambiguous or unincorporated dispatched call is retried.

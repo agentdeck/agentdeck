@@ -1,8 +1,8 @@
 # SPEC-PROVIDER-CALL-CUSTODY: Provider Call Custody
 
 > Status: Final
-> Version: 0.1.0
-> Last Updated: 2026-09-03
+> Version: 0.1.1
+> Last Updated: 2026-10-27
 > Implementation: Complete
 > Review State: consensus-approved
 > Audience: AgentDeck callers, execution-host implementers, and provider-adapter contributors
@@ -15,6 +15,11 @@ already represent behavior and billable usage even when a process stops before
 the response reaches a canonical Record.
 
 ## 2. Scope & Philosophy Alignment
+
+The private [recording recovery extension](SPEC-RECORDING-RECOVERY.md) adds
+`observed_times` and `timing_basis` in journal entry schema "0.2". Times are local
+observations before durable transition writes; they do not establish provider
+receipt/end or permit retries. Existing entries are read without synthetic times.
 
 - Preserves execution truth at the provider boundary (`SPEC.md` §1.4).
 - Keeps policy separate from mechanism: the execution declares a custody
@@ -58,6 +63,12 @@ error                            optional diagnostic
 
 `intent` MUST preserve Player, provider/model, lifecycle phase, Match/turn
 correlation when available, and the canonical composed-input identity.
+
+Instruction representation follows `SPEC-LLM` PCA2: new intents bind the hash of
+both Player `instructions` and ordered conversation `messages`. Earlier intents
+may bind the message-array hash, with instruction text in a historical `system`
+entry. Readers preserve each stored identity; they do not reinterpret or rehash
+older entries as if they used the new representation.
 `dispatch` MUST preserve the exact bounded SDK-request audit already required by
 `SPEC-LLM` PCA1-PCA5. `result` MUST preserve the canonical JSON-safe
 provider-call payload and per-call usage known to AgentDeck. It does not claim
@@ -207,12 +218,14 @@ recovery, Record deduplication, and existing sequential/parallel execution.
 `ProviderCallJournal` is narrower than a generic observation store and matches
 the existing `provider_call` execution vocabulary. Memory and filesystem are
 the only built-in backends initially. A response journal does not make Match
-resume safe; deterministic resume would require a separately earned contract
-covering Game, Player history, Controller, RNG, and precondition identity.
+resume safe. [SPEC-CHECKPOINT](SPEC-CHECKPOINT.md) separately governs supported
+Game state, Player history, Controller, RNG, and precondition identity. It
+requires this journal and rejects ambiguous post-boundary dispatch; this
+custody component does not restore execution state itself.
 
 ## 12. Non-Goals / Future Work
 
-- Deterministic Match resume after process restart.
+- Match restoration within the custody component (owned by `SPEC-CHECKPOINT`).
 - Provider-side storage or retrieval as the primary custody mechanism.
 - Database, object-storage, cache, or plugin frameworks.
 - Automatic journal compaction or retention policy.
@@ -224,3 +237,4 @@ covering Game, Player history, Controller, RNG, and precondition identity.
 - `SPEC-ASSEMBLY`
 - `SPEC-RECORDER`
 - `SPEC-CONSOLE`
+- `SPEC-CHECKPOINT`

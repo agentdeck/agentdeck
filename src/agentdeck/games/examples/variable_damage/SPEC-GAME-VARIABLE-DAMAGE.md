@@ -273,4 +273,4 @@ Expected properties:
 - [`SPEC-GAME`](../../../../../specs/SPEC-GAME.md)
 - [`SPEC-GAME-MECHANIC-TURN-BASED`](../../../../../specs/SPEC-GAME-MECHANIC-TURN-BASED.md)
 - [`SPEC-GAME-FIXED-DAMAGE`](../fixed_damage/SPEC-GAME-FIXED-DAMAGE.md)
-- [`FixedDamage Arc 1`](../../../../../research/2026-03-23-fixed-damage-arc-1/README.md)
+- [`The Agentic Edge`](../../../../../research/2026-04-27-agentic-edge-strategy-stack/README.md)

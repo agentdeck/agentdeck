@@ -27,7 +27,8 @@ def test_mock_player_cycles_through_actions() -> None:
 def test_mock_player_default_model_is_honest() -> None:
     player = MockPlayer(name="Tester")
 
-    assert player.get_summary()["model"] == "mock"
+    assert "model" not in player.get_summary()
+    assert "model" not in player.describe()
 
 
 def test_mock_player_summary_retains_model_provenance() -> None:

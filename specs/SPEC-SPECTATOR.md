@@ -1,8 +1,8 @@
 # SPEC-SPECTATOR: Observer Contract
 
 > Status: Final
-> Version: 2.2.0
-> Last Updated: 2026-09-03
+> Version: 2.3.0
+> Last Updated: 2026-11-01
 > Implementation: Complete
 > Audience: Spectator authors, analytics engineers, observability contributors
 
@@ -808,3 +808,8 @@ def test_logger_writes_to_core_streams():
 - [SPEC-REPLAY.md](./SPEC-REPLAY.md) (ReplayEngine reuses the spectator API with an isolated EventBus)
 - [SPEC-PLAYER.md](./SPEC-PLAYER.md) (Three-phase lifecycle: handshake → turn → conclusion)
 - [SPEC-PRICING.md](./SPEC-PRICING.md) (TokenUsageTracker pricing integration requirements)
+
+
+## Static teams and scoped results
+
+The additive [SPEC-TEAMS](SPEC-TEAMS.md) contract governs Game-owned fixed teams, `GameStatus.team_outcomes`, and canonical `metadata.match.team_outcomes`. Team results remain separate from scalar Player winners. Consumers must preserve the declared scope through failure, replay and presentation, and must not infer individual wins/losses or a draw from team-only results. Historical Records without this declaration retain their existing behavior.

@@ -50,8 +50,14 @@ class DummyLogger:
 
 
 class DummyGame:
-    def __init__(self, *, validation_error: Optional[Exception] = None) -> None:
+    def __init__(
+        self,
+        *,
+        validation_error: Optional[Exception] = None,
+        mechanic: str = "turn_based",
+    ) -> None:
         self.validation_error = validation_error
+        self.mechanic = mechanic
 
     def validate_state(self, state: Dict[str, Any]) -> None:
         if self.validation_error:
@@ -240,6 +246,21 @@ def test_mr2_record_turn_emits_gameplay_and_preserves_snapshots():
     assert snapshot.data["interaction"]["usage_info"]["input_tokens"] == 10
 
 
+def test_mr2_record_turn_uses_custom_game_mechanic():
+    """A custom Game stays custom when it reuses the canonical turn recorder."""
+    runtime, console, _, _ = _make_runtime(game=DummyGame(mechanic="simultaneous"))
+
+    runtime.record_turn(
+        player="Alice",
+        state_before={"epoch": 1},
+        state_after={"epoch": 2},
+        action=ActionResult(action="CLAIM", raw_response="ACTION: CLAIM"),
+        turn_context=_turn_context(),
+    )
+
+    assert console.dispatched_events[0].data["mechanic"] == "simultaneous"
+
+
 def test_mr3_handle_parse_failure_delegates_shared_pipeline_and_returns_policy():
     """
     SPEC-MATCH-RUNTIME MR3: runtime routes parse failures through the shared policy helper.
@@ -337,3 +358,172 @@ def test_log_writes_logger_and_emits_log_event():
         "level": "info",
         "log_context": {"reason": "midgame"},
     }
+
+
+def test_public_decision_broker_preserves_game_context_inputs_and_errors():
+    runtime, console, _, game = _make_runtime()
+    player = DummyPlayer("Alice")
+    context = _turn_context()
+    view, extras = {"visible": [1]}, {"hint": "choose"}
+    action = ActionResult(action="MOVE")
+    calls = []
+
+    def broker(received_view, received_player, received_game, **kwargs):
+        calls.append((received_view, received_player, received_game, kwargs))
+        return action
+
+    console.get_player_action = broker
+    assert runtime.get_player_action(view, player, turn_context=context, extras=extras) is action
+    assert calls == [(view, player, game, {"turn_context": context, "extras": extras})]
+    error = LookupError("response unavailable")
+
+    def fail(*args, **kwargs):
+        raise error
+
+    console.get_player_action = fail
+    with pytest.raises(LookupError) as caught:
+        runtime.get_player_action(view, player, turn_context=context)
+    assert caught.value is error
+
+
+def _record_simultaneous_slots(runtime):
+    state = {"score": {"Alice": 1}, "_private": 7}
+    for player in ["Alice", "Bob"]:
+        context = _turn_context(player=player)
+        context.decision_id = f"choice-{player}"
+        skipped = player == "Bob"
+        runtime.record_decision(
+            player=player,
+            state=state,
+            action=ActionResult(
+                action="__SKIP_TURN__" if skipped else "MOVE",
+                raw_response="invalid" if skipped else "ACTION: MOVE",
+                metadata={"_skip_turn": True, "parser_success": False} if skipped else {},
+            ),
+            turn_context=context,
+            decision_id=context.decision_id,
+        )
+    return state
+
+
+def test_simultaneous_resolution_is_separate_and_has_no_duplicate_interaction():
+    runtime, console, _, _ = _make_runtime()
+    state = _record_simultaneous_slots(runtime)
+    runtime.record_phase_resolution(
+        phase_index=0,
+        participants=["Alice", "Bob"],
+        decision_ids=["choice-Alice", "choice-Bob"],
+        skipped_players=["Bob"],
+        state_before=state,
+        state_after={"score": {"Alice": 2}, "_private": 7},
+        rng_label="simultaneous/phase/0/resolve",
+    )
+    assert [event.type for event in runtime.events] == ["gameplay", "gameplay", "phase_resolved"]
+    resolution = runtime.events[-1]
+    assert resolution.data["state_before"] == {"score": {"Alice": 1}}
+    assert resolution.data["state_after"] == {"score": {"Alice": 2}}
+    assert resolution.context["phase_index"] == 0
+    assert console._current_phase_index == 0
+    assert "phase_index" not in console.event_bus._base_context
+    assert not {"interaction", "action", "player", "usage_info"} & resolution.data.keys()
+    assert runtime.events[1].data["decision_status"] == "skipped"
+    state["score"]["Alice"] = 99
+    assert resolution.data["state_before"]["score"]["Alice"] == 1
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"decision_ids": ["choice-Alice", "choice-Alice"]},
+        {"decision_ids": ["choice-Alice", "unknown"]},
+        {"decision_ids": ["choice-Bob", "choice-Alice"]},
+        {"participants": ["Alice", "Alice"]},
+        {"participants": ["Alice"], "decision_ids": ["choice-Alice"]},
+        {"skipped_players": []},
+        {"phase_index": 1},
+        {"state_before": {"score": {"Alice": 5}}},
+    ],
+)
+def test_resolution_rejects_broken_slot_and_snapshot_references(changes):
+    runtime, _, _, _ = _make_runtime()
+    state = _record_simultaneous_slots(runtime)
+    args = {
+        "phase_index": 0,
+        "participants": ["Alice", "Bob"],
+        "decision_ids": ["choice-Alice", "choice-Bob"],
+        "skipped_players": ["Bob"],
+        "state_before": state,
+        "state_after": {"score": {"Alice": 2}},
+        "rng_label": "simultaneous/phase/0/resolve",
+        **changes,
+    }
+    with pytest.raises(ValueError):
+        runtime.record_phase_resolution(**args)
+    assert [event.type for event in runtime.events] == ["gameplay", "gameplay"]
+
+
+def test_duplicate_decision_and_duplicate_resolution_are_rejected():
+    runtime, _, _, _ = _make_runtime()
+    state = _record_simultaneous_slots(runtime)
+    with pytest.raises(ValueError, match="Duplicate.*decision_id"):
+        runtime.record_decision(
+            player="Alice",
+            state=state,
+            action=ActionResult(action="MOVE"),
+            turn_context=_turn_context(),
+            decision_id="choice-Alice",
+        )
+    args = dict(
+        phase_index=0,
+        participants=["Alice", "Bob"],
+        decision_ids=["choice-Alice", "choice-Bob"],
+        skipped_players=["Bob"],
+        state_before=state,
+        state_after=state,
+        rng_label="simultaneous/phase/0/resolve",
+    )
+    runtime.record_phase_resolution(**args)
+    with pytest.raises(ValueError, match="already resolved"):
+        runtime.record_phase_resolution(**args)
+    assert len(runtime.events) == 3
+
+
+def test_resolution_is_committed_before_a_publication_callback_can_interrupt():
+    runtime, console, _, _ = _make_runtime()
+    state = _record_simultaneous_slots(runtime)
+    state_after = {"score": {"Alice": 2}, "_private": 7}
+
+    class Interrupt:
+        def on_phase_resolved(self, event):
+            assert runtime._last_committed_state == state_after
+            assert 0 in runtime._resolved_phases
+            raise KeyboardInterrupt("publication interrupted")
+
+    console.event_bus.subscribe(Interrupt())
+    args = dict(
+        phase_index=0,
+        participants=["Alice", "Bob"],
+        decision_ids=["choice-Alice", "choice-Bob"],
+        skipped_players=["Bob"],
+        state_before=state,
+        state_after=state_after,
+        rng_label="simultaneous/phase/0/resolve",
+    )
+    with pytest.raises(KeyboardInterrupt, match="publication interrupted"):
+        runtime.record_phase_resolution(**args)
+    assert runtime._last_committed_state == state_after
+    with pytest.raises(ValueError, match="already resolved"):
+        runtime.record_phase_resolution(**args)
+
+
+def test_decision_rejects_non_json_metadata_without_publishing_a_false_fact():
+    runtime, _, _, _ = _make_runtime()
+    with pytest.raises(ValueError):
+        runtime.record_decision(
+            player="Alice",
+            state={},
+            turn_context=_turn_context(),
+            decision_id="choice-Alice",
+            action=ActionResult(action="MOVE", metadata={"invalid": float("nan")}),
+        )
+    assert runtime.events == []

@@ -8,6 +8,7 @@ from typing import Any, Dict, List, Optional
 
 from ..core.base.spectator import Spectator
 from ..core.types import Event, EventContext, MatchResult
+from ..utils.outcome import has_team_result_scope
 from .utils import CounterMap, DurationTracker
 
 
@@ -27,6 +28,17 @@ class StatsTracker(Spectator):
         self.wins = defaultdict(int)
         self.losses = defaultdict(int)
         self.draws = 0
+        self.incomplete_matches = 0
+        self.no_winner_matches = 0
+        self.team_matches = 0
+        self.team_outcome_counts: Dict[str, Dict[str, int]] = {}
+        self._team_players = set()
+        self._individual_players = set()
+        self.decision_count = 0
+        self.observed_phase_count = 0
+        self.resolved_phase_count = 0
+        self.skipped_decision_count = 0
+        self._observed_phase_indexes = set()
 
         self.total_turns = defaultdict(int)
 
@@ -43,13 +55,19 @@ class StatsTracker(Spectator):
         self, game, players, match_id=None, context: Optional[EventContext] = None, **kwargs
     ):
         """Track match start."""
-        self.current_match_start = time.time()
+        self.current_match_start = (context or {}).get("timestamp", time.time())
         self.current_turn_start = None  # Reset turn timing for new match
         self.current_players = [p.name for p in players]
+        self._observed_phase_indexes = set()
 
     def on_gameplay(self, event: Event) -> None:
         """Track gameplay statistics."""
         data = event.data
+        self.decision_count += 1
+        collected = data.get("step_kind") == "decision"
+        if collected and data["phase_index"] not in self._observed_phase_indexes:
+            self._observed_phase_indexes.add(data["phase_index"])
+            self.observed_phase_count += 1
         player = data.get("player")
         if player is None:
             return
@@ -60,31 +78,60 @@ class StatsTracker(Spectator):
         else:
             action_record = "UNKNOWN"
 
-        self.actions.increment(player, action_record)
+        if collected and data.get("decision_status") == "skipped":
+            self.skipped_decision_count += 1
+        else:
+            self.actions.increment(player, action_record)
         self.total_turns[player] += 1
 
-        if self.current_turn_start:
-            turn_time = time.time() - self.current_turn_start
-            self.turn_durations.record(player, turn_time)
+        turn_time = (data.get("turn_context") or {}).get("duration", event.duration)
+        if isinstance(turn_time, (int, float)) and not isinstance(turn_time, bool):
+            self.turn_durations.record(player, float(turn_time))
 
-        self.current_turn_start = time.time()
+    def on_phase_resolved(self, event: Event) -> None:
+        """Count the joint transition without attributing another Player action."""
+        self.resolved_phase_count += 1
 
     def on_match_end(self, result: MatchResult, context: Optional[EventContext] = None):
         """Track match end statistics."""
         self.total_matches += 1
 
         # Track winner/loser
-        if result.winner:
-            self.wins[result.winner] += 1
-            for player in self.current_players:
-                if player != result.winner:
-                    self.losses[player] += 1
+        incomplete = result.metadata.get("outcome") in {
+            "aborted",
+            "unavailable",
+            "execution_error",
+            "incomplete",
+        }
+        if incomplete:
+            self.incomplete_matches += 1
+        team_outcomes = result.team_outcomes
+        if has_team_result_scope(result):
+            self.team_matches += 1
+            self._team_players.update(self.current_players)
+            for team_id, outcome in team_outcomes.items():
+                counts = self.team_outcome_counts.setdefault(team_id, {})
+                counts[outcome] = counts.get(outcome, 0) + 1
+            if not team_outcomes and not incomplete:
+                self.no_winner_matches += 1
         else:
-            self.draws += 1
+            self._individual_players.update(self.current_players)
+            if result.winner:
+                self.wins[result.winner] += 1
+                for player in self.current_players:
+                    if player != result.winner:
+                        self.losses[player] += 1
+            elif result.metadata.get("outcome") in {"completed", "truncated"}:
+                self.no_winner_matches += 1
+            elif not incomplete:
+                self.draws += 1
 
         # Track match duration
-        if self.current_match_start:
-            duration = time.time() - self.current_match_start
+        duration = result.metadata.get("duration_seconds", result.metadata.get("duration"))
+        timestamp = (context or {}).get("timestamp")
+        if duration is None and self.current_match_start is not None and timestamp is not None:
+            duration = timestamp - self.current_match_start
+        if isinstance(duration, (int, float)) and duration >= 0:
             self.match_durations.append(duration)
 
     def on_dialogue_turn(
@@ -112,20 +159,39 @@ class StatsTracker(Spectator):
             }
         )
 
-    def get_win_rate(self, player: str) -> float:
+    def get_win_rate(self, player: str) -> Optional[float]:
         """Get win rate for a player."""
+        if player in self._team_players and player not in self._individual_players:
+            return None
         total = self.wins[player] + self.losses[player]
         if total == 0:
             return 0.0
         return self.wins[player] / total
 
     def get_stats(self) -> Dict[str, Any]:
-        """Get all statistics as a dictionary."""
-        stats = {"total_matches": self.total_matches, "draws": self.draws, "players": {}}
+        """Get statistics; phase counts cover explicitly tagged simultaneous facts."""
+        stats = {
+            "total_matches": self.total_matches,
+            "draws": self.draws,
+            "incomplete_matches": self.incomplete_matches,
+            "no_winner_matches": self.no_winner_matches,
+            "team_matches": self.team_matches,
+            "teams": {team: dict(counts) for team, counts in self.team_outcome_counts.items()},
+            "decision_count": self.decision_count,
+            "observed_phase_count": self.observed_phase_count,
+            "resolved_phase_count": self.resolved_phase_count,
+            "skipped_decision_count": self.skipped_decision_count,
+            "players": {},
+        }
 
         # Compile per-player statistics
         # Include total_turns to capture players from drawn matches
-        all_players = set(self.wins.keys()) | set(self.losses.keys()) | set(self.total_turns.keys())
+        all_players = (
+            set(self.wins.keys())
+            | set(self.losses.keys())
+            | set(self.total_turns.keys())
+            | self._team_players
+        )
 
         for player in all_players:
             player_stats = {
@@ -175,6 +241,16 @@ class StatsTracker(Spectator):
         output("=" * 50)
         output(f"Total Matches: {stats['total_matches']}")
         output(f"Draws: {stats['draws']}")
+        if stats["no_winner_matches"]:
+            output(f"Matches without a declared winner: {stats['no_winner_matches']}")
+        for team_id, counts in stats["teams"].items():
+            outcome_counts = ", ".join(f"{outcome}: {count}" for outcome, count in counts.items())
+            output(f"Team {team_id}: {outcome_counts}")
+        if stats["observed_phase_count"] or stats["resolved_phase_count"]:
+            output(f"Recorded decision slots: {stats['decision_count']}")
+            output(f"Simultaneous phases observed: {stats['observed_phase_count']}")
+            output(f"Simultaneous phases resolved: {stats['resolved_phase_count']}")
+            output(f"Skipped decision slots: {stats['skipped_decision_count']}")
 
         if stats.get("avg_match_duration"):
             output(f"Avg Match Duration: {stats['avg_match_duration']:.2f}s")
@@ -187,7 +263,8 @@ class StatsTracker(Spectator):
             output(f"\n{player}:")
             output(f"  Wins: {player_stats['wins']}")
             output(f"  Losses: {player_stats['losses']}")
-            output(f"  Win Rate: {player_stats['win_rate']:.1%}")
+            rate = player_stats["win_rate"]
+            output(f"  Win Rate: {rate:.1%}" if rate is not None else "  Win Rate: Not applicable")
             output(f"  Total Turns: {player_stats['total_turns']}")
 
             if player_stats["avg_turn_time"]:

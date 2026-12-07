@@ -1,9 +1,9 @@
 # SPEC-REPLAY: Replay Engine Contract
 
 > Status: Final
-> Version: 2.1.0
-> Last Updated: 2026-09-03
-> Implementation: Complete
+> Version: 2.3.0
+> Last Updated: 2026-10-31
+> Implementation: Implemented
 > Audience: Data analysts, debugging tool authors, visualization developers, core contributors
 
 ## 1. Purpose
@@ -24,7 +24,11 @@
 - **Prompt / Interaction Replay**: Consume Recorder's canonical `events` stream and emit payloads exactly as persisted so prompt and interaction metadata survive round-trip without shape changes.
 - **Context Reconstruction**: Rebuild EventContext from stored metadata (session_id, batch_id, match_id, phase_index, timestamp) without recomputation.
 - **Event Emission**: Emit MATCH_START → recorded PLAYER_HANDSHAKE_* / gameplay / conclusion events → MATCH_END through EventBus for spectator consumption (matches live execution order per SPEC-CONSOLE §6.6 E1).
-- **Playback Control**: Support speed multiplier (2.0 = 2x speed, 0.5 = half speed, 0.0 = instant) via ReplayScheduler for time-based delays.
+- **Recorder Destinations**:
+- Before any spectator callbacks, ReplayEngine MUST preflight built-in Recorders in the effective spectator set and raise `FileExistsError` if their deterministic Match destination already exists. Recorder-side atomic initial publication remains authoritative against a later race.
+- Recorders MUST NOT be silently excluded from additive session scopes. A fresh destination may receive a new recording of the replay stream; proxy Games/Players can have incomplete configuration and source provenance, so this is not a complete clone of the input Record.
+
+**Playback Control**: Support speed multiplier (2.0 = 2x speed, 0.5 = half speed, 0.0 = instant) via ReplayScheduler for time-based delays.
 - **Spectator Binding**: Subscribe spectators to isolated EventBus before replay, unsubscribe after (same semantics as live execution).
 - **State Preservation**: Re-emit recorded `state_before` / `state_after` payloads without recomputation.
 - **Parity Guarantees**: Ensure replayed events match recorded events (type, data, context, ordering) for analysis validity.
@@ -68,12 +72,15 @@ class ReplayEngine:
 
 ```python
 class ReplayScheduler:
-    def __init__(self, speed: float = 1.0):
+    def __init__(self, *, speed: float = 1.0, min_delay: float = 0.0,
+                 max_delay: float = float("inf")):
         """
         Control playback speed.
 
         Args:
             speed: Playback speed multiplier (1.0 = real-time, 2.0 = 2x faster, 0.0 = instant)
+            min_delay: Optional lower bound for positive inter-event delays.
+            max_delay: Optional upper bound; the default preserves recorded pauses.
         """
         self.speed = speed
 
@@ -123,7 +130,7 @@ Execute replay with spectators.
 ### 6.2 Event Parity (EP)
 4. **EP1**: MUST replay every recorded event exactly once, in recorded order, with identical event type and data payload.
 5. **EP2**: MUST emit event types consistent with live execution (MATCH_START, PLAYER_HANDSHAKE_*, GAMEPLAY, domain events, PLAYER_CONCLUSION, MATCH_END).
-6. **EP3**: EventContext MUST be rehydrated with same session_id, match_id, phase_index, timestamp as recorded (no recomputation).
+6. **EP3**: EventContext MUST be rehydrated with same session_id, match_id, phase_index, timestamp and supplied monotonic_time as recorded (no recomputation). If context.timestamp is absent, use the recorded Event.timestamp. If monotonic_time is absent, expose `null` rather than inventing a playback clock or retaining the previous event's value. Synthesized handshake-start events inherit the recorded completion/abort event's clocks.
 
 ### 6.3 Timing & Ordering (TO)
 7. **TO1**: MUST replay events sequentially in recorded order; no reordering allowed.
@@ -190,6 +197,10 @@ Execute replay with spectators.
 
 **Input Validation**:
 - Missing `schema_version` or any version other than `2.0` → **MUST raise `ValueError`** with a descriptive message.
+
+**Recorder Destinations**:
+- Before any spectator callbacks, ReplayEngine MUST preflight built-in Recorders in the effective spectator set and raise `FileExistsError` if their deterministic Match destination already exists. Recorder-side atomic initial publication remains authoritative against a later race.
+- Recorders MUST NOT be silently excluded from additive session scopes. A fresh destination may receive a new recording of the replay stream; proxy Games/Players can have incomplete configuration and source provenance, so this is not a complete clone of the input Record.
 
 **Playback Control**:
 - `speed < 0` → **MUST treat as 0.0** (instant replay, skip all delays).
@@ -389,3 +400,13 @@ viewer.print_summary()
 
 **Ready for implementation.**
 This specification defines the current replay contract for complete lifecycle support (handshake, turns, conclusion, parse failures) using Recorder v2.0 canonical event payloads as the source of truth.
+
+## Simultaneous replay
+
+Replay re-emits recorded simultaneous decision GAMEPLAY and PHASE_RESOLVED
+facts verbatim and in order. Only the resolution establishes a committed joint
+transition; unresolved decisions remain unresolved. Replay MUST NOT infer a
+transition from decision collection, call Players, rerun Game resolution or
+copy interaction usage into the resolution. Live, memory and disk replay must
+preserve the same source payloads, phase links, skipped markers and incomplete
+outcomes. Untagged historical gameplay retains its existing meaning.

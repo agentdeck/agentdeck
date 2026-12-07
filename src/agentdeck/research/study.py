@@ -94,6 +94,9 @@ class StudyExecutionGroup:
     entrypoint: str
     artifacts: tuple[str, ...] = ()
 
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "artifacts", tuple(self.artifacts))
+
     def as_dict(self) -> dict[str, Any]:
         result: dict[str, Any] = {
             "id": self.id,
@@ -142,6 +145,9 @@ class StudyCell:
     assembly_run: str
     assignments: tuple[ConditionAssignment, ...] = ()
 
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "assignments", tuple(self.assignments))
+
     def as_dict(self) -> dict[str, Any]:
         result: dict[str, Any] = {
             "id": self.id,
@@ -179,6 +185,10 @@ class StudyDefinition:
     lineage: StudyLineage | None = None
     source_path: Path = field(default=Path(), compare=False, repr=False)
     package_root: Path = field(default=Path(), compare=False, repr=False)
+
+    def __post_init__(self) -> None:
+        for name in ("hypotheses", "execution_groups", "phases", "conditions", "cells"):
+            object.__setattr__(self, name, tuple(getattr(self, name)))
 
     def as_dict(self) -> dict[str, Any]:
         study: dict[str, Any] = {
@@ -255,6 +265,26 @@ class PreparedStudy:
             "provider_requirements": [dict(item) for item in self.provider_requirements],
             "plan_sha256": self.plan_sha256,
         }
+
+
+def _validate_prepared_study(prepared: PreparedStudy) -> None:
+    definition_payload = prepared.definition.as_dict()
+    identity = {
+        "schema_version": prepared.schema_version,
+        "research_contract_version": prepared.research_contract_version,
+        "definition": definition_payload,
+        "definition_sha256": prepared.definition_sha256,
+        "execution_groups": [group.as_dict() for group in prepared.execution_groups],
+    }
+    if (
+        _sha256(definition_payload) != prepared.definition_sha256
+        or _sha256(identity) != prepared.plan_sha256
+    ):
+        raise ValueError("PreparedStudy identity does not match its payload")
+    if prepared.total_matches != sum(
+        group.prepared_assembly.total_matches for group in prepared.execution_groups
+    ):
+        raise ValueError("PreparedStudy total_matches does not match its Assemblies")
 
 
 class _Diagnostics:

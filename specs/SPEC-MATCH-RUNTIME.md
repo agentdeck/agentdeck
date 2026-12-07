@@ -1,9 +1,9 @@
 # SPEC-MATCH-RUNTIME: Match Infrastructure Context
 
 > Status: Final
-> Version: 1.1.1
-> Last Updated: 2026-09-02
-> Implementation: ✅ Complete
+> Version: 1.2.0
+> Last Updated: 2026-10-31
+> Implementation: Implemented
 > Audience: Core contributors, mechanic authors, researchers extending execution loops
 
 ## 1. Purpose
@@ -97,6 +97,7 @@ class MatchRuntime:
 
 ### 4.3 `record_turn`
 - Builds the canonical `EventType.GAMEPLAY` payload by delegating to the shared builder defined in `SPEC-GAMEPLAY-EVENT-DATA.md`, then emits it through the runtime’s event bus.
+- Resolves `mechanic` from the Game bound to this runtime. Reusing `record_turn()` from a custom mechanic MUST preserve that mechanic's provenance rather than silently labeling it `turn_based`.
 - Ensures JSON-serialisability and guarantees that Recorder/spectators receive the full action + interaction transcript via events (aligned with `SPEC-RECORDER v2.0.0`).
 - Mechanics MUST call this whenever an LLM player produces a response that leads to an action (even if the action later fails validation or gets skipped).  
 - `TurnContext` contains `turn_number`, `player_name`, `phase_index`, `rng_label`, `started_at`, `duration`, `match_id` (see `SPEC-GAME-MECHANIC-TURN-BASED.md` §4.2). Mechanics supply the context; runtime includes it in the emitted event for downstream consumers.
@@ -125,9 +126,12 @@ class MatchRuntime:
 - Mechanics MAY attach `player`, `turn_number`, or custom fields (e.g., phase, outcome).
 
 ### 4.8 `checkpoint`
-- Hook for future checkpoint/resume.  
-- Currently a no-op; mechanics MAY call without worrying about implementation details.  
-- Console can override to persist state snapshots for long-running experiments (runtime automatically forwards to console helper).
+- Persist a complete supported boundary when `Console.run_checkpointed` is active,
+  under `SPEC-CHECKPOINT` CP1–CP5.
+- Return only after an atomic durable snapshot succeeds; persistence failure
+  halts execution before the next turn. Ordinary execution has no persistence request.
+- Mechanics call only after all turn actions, events, status checks, counters and
+  end hooks have completed. This hook does not establish support for custom mechanics.
 
 ## 5. Invariants & Guarantees
 1. **Runtime Isolation (MR1)**: One runtime per match. No shared mutable state across matches or workers.
@@ -174,3 +178,27 @@ final_state, mechanic_events, truncated = game.run(runtime, ordered_players)
 - `SPEC-RECORDER.md` – Recording schema used by `record_turn`.
 - `SPEC-OBSERVABILITY.md` – Event envelope and routing schema enforced by `emit_event`.
 - `SPEC-PARALLEL.md` – Seed derivation and RNG requirements satisfied by `fork_rng`.
+
+## Simultaneous infrastructure
+
+The runtime exposes read-only `mechanic: str | None` provenance. A stock
+simultaneous helper identifies itself before decisions or status checks, so
+Console can finalize zero-decision and custom-composed matches without
+inspecting Game classes or names.
+
+Public additions are:
+
+- `get_player_action(player_view, player, *, turn_context, extras=None) -> ActionResult`:
+  use the existing Player/Controller policy broker for this runtime's exact
+  Game, including worker execution; preserve original errors and provenance.
+- `record_decision(*, player, state, action, turn_context, decision_id) -> None`:
+  emit canonical simultaneous decision GAMEPLAY without applying an action.
+- `record_phase_resolution(*, phase_index, participants, decision_ids,
+  skipped_players, state_before, state_after, rng_label) -> None`: emit one
+  PHASE_RESOLVED after validated joint commit and establish the latest committed
+  state for normal exception finalization.
+
+Payloads and validation are defined in `SPEC-GAME-MECHANIC-SIMULTANEOUS` §4–7.
+Existing `record_turn` signatures and sequential payloads remain unchanged.
+Immediate event capture does not expand Recorder durability guarantees; workers
+may buffer until returning an execution artifact.

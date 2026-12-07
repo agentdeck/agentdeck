@@ -1,0 +1,422 @@
+/**
+ * Debug report presentation; palette shared with the assessment report
+ */
+
+:root {
+  --debug-blue-bg: #0c1423;
+  --debug-blue-surface: #121e30;
+  --debug-blue-surface-2: #17263c;
+  --debug-blue-border: #304057;
+  --debug-blue-border-soft: #1d344e;
+  --debug-blue-text: #e5edf7;
+  --debug-blue-muted: #a8b9d1;
+  --debug-blue-accent: #8bd9ff;
+  --debug-blue-highlight: #abe1ff;
+}
+
+.debug-viewer {
+  font-family: var(--debug-font-ui);
+  background: transparent;
+  color: var(--debug-blue-text);
+  padding: 0;
+  border-radius: 0;
+  border: 0;
+  min-height: 400px;
+}
+
+.debug-header {
+  background: transparent;
+  border: 0;
+  border-radius: 0;
+  padding: 0;
+  margin-bottom: 42px;
+}
+
+.debug-header h2 {
+  margin: 0 0 18px;
+  color: var(--debug-blue-text);
+  font-size: 20px;
+  line-height: normal;
+}
+
+.debug-match-info {
+  display: flex;
+  gap: 20px;
+  font-size: 13px;
+  color: var(--debug-blue-muted);
+}
+
+.debug-frame-info {
+  background: var(--debug-blue-surface);
+  border: 1px solid var(--debug-blue-border-soft);
+  border-radius: 12px;
+  padding: 24px;
+  margin: 42px 0;
+}
+
+.debug-row {
+  display: flex;
+  gap: 12px;
+  margin: 8px 0;
+  font-size: 16px;
+}
+
+.debug-row label {
+  color: var(--debug-blue-muted);
+  font-weight: 600;
+  min-width: 80px;
+}
+
+.debug-row span {
+  color: var(--debug-blue-text);
+}
+
+.debug-highlight-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--debug-blue-border-soft);
+  color: var(--debug-blue-highlight);
+}
+
+.debug-highlight-icon {
+  font-size: 16px;
+  line-height: 1;
+  flex: 0 0 auto;
+}
+
+.debug-highlight-text {
+  color: var(--debug-blue-text);
+  font-size: 13px;
+  line-height: 1.4;
+}
+
+.debug-state-comparison {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 16px;
+  margin-bottom: 16px;
+}
+
+.debug-state-column h3 {
+  margin: 0 0 8px 0;
+  font-size: 20px;
+  color: var(--debug-blue-text);
+}
+
+.debug-state-column pre {
+  background: #0b1423;
+  border: 0;
+  border-radius: 6px;
+  padding: 16px;
+  font-size: 13px;
+  line-height: 1.6;
+  overflow-x: auto;
+  margin: 0;
+  color: var(--debug-blue-text);
+}
+
+.debug-section {
+  background: transparent;
+  border: 0;
+  border-radius: 0;
+  padding: 0;
+  margin: 42px 0;
+}
+
+.debug-section h3 {
+  margin: 0 0 18px;
+  font-size: 25px;
+  line-height: normal;
+  color: var(--debug-blue-text);
+}
+
+.debug-section pre {
+  background: #0b1423;
+  border: 0;
+  border-radius: 6px;
+  padding: 16px;
+  font-size: 13px;
+  line-height: 1.6;
+  overflow-x: auto;
+  margin: 0;
+  white-space: pre-wrap;
+  color: var(--debug-blue-text);
+}
+
+.debug-prompt-response {
+  display: flex;
+  flex-direction: column;
+  gap: 24px;
+}
+
+.debug-prompt-section h4 {
+  margin: 0 0 14px;
+  font-size: 18px;
+  color: var(--debug-blue-text);
+}
+
+.debug-lifecycle-list {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.debug-lifecycle-item {
+  background: var(--debug-blue-surface);
+  border: 1px solid var(--debug-blue-border-soft);
+  border-radius: 12px;
+  overflow: hidden;
+}
+
+.debug-lifecycle-item > summary {
+  list-style: none;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  cursor: pointer;
+  padding: 18px 24px;
+  color: var(--debug-blue-text);
+  font-size: 16px;
+  flex-wrap: wrap;
+}
+
+.debug-lifecycle-item > summary::-webkit-details-marker {
+  display: none;
+}
+
+.debug-lifecycle-item > summary::before {
+  content: "";
+  flex: 0 0 auto;
+  border-top: 4px solid transparent;
+  border-bottom: 4px solid transparent;
+  border-left: 6px solid var(--debug-blue-accent);
+}
+
+.debug-lifecycle-item[open] > summary::before {
+  transform: rotate(90deg);
+}
+
+.debug-lifecycle-item > summary:focus-visible {
+  outline: 2px solid var(--debug-blue-highlight);
+  outline-offset: -3px;
+}
+
+.debug-lifecycle-item[open] > summary {
+  border-bottom: 1px solid var(--debug-blue-border-soft);
+}
+
+.debug-lifecycle-player {
+  font-weight: 700;
+  color: var(--debug-blue-text);
+}
+
+.debug-lifecycle-status {
+  margin-inline-start: auto;
+  color: var(--debug-blue-muted);
+  text-transform: none;
+  letter-spacing: 0.04em;
+  font-size: 13px;
+}
+
+.debug-lifecycle-body {
+  padding: 24px;
+}
+
+.debug-lifecycle-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 24px;
+}
+
+.debug-lifecycle-block h4 {
+  margin: 0 0 14px;
+  font-size: 18px;
+  color: var(--debug-blue-text);
+}
+
+.debug-lifecycle-block pre {
+  margin: 0;
+  background: #0b1423;
+  border: 0;
+  border-radius: 6px;
+  padding: 16px;
+  font-size: 13px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  overflow-x: auto;
+  max-height: 240px;
+}
+
+#debug-handshake-list > .debug-lifecycle-item > .debug-lifecycle-body > .debug-lifecycle-grid pre {
+  max-height: none;
+}
+
+.debug-victory {
+  background: var(--debug-blue-surface);
+  border: 1px solid var(--debug-blue-border);
+  border-radius: 12px;
+  padding: 24px;
+  text-align: left;
+}
+
+.debug-victory h2 {
+  margin: 0 0 16px 0;
+  color: var(--debug-blue-text);
+  font-size: 25px;
+}
+
+.debug-victory h3 {
+  margin: 16px 0 8px 0;
+  color: var(--debug-blue-text);
+  font-size: 20px;
+}
+
+.debug-victory pre {
+  background: #0b1423;
+  border: 0;
+  border-radius: 6px;
+  padding: 16px;
+  font-size: 13px;
+  text-align: left;
+  overflow-x: auto;
+  color: var(--debug-blue-text);
+  line-height: 1.6;
+}
+
+/* =========================================================================
+   Controls Bar (External - in index.html)
+   ========================================================================= */
+
+.viewer-controls.skin-debug {
+  background: var(--debug-blue-surface);
+  border: 1px solid var(--debug-blue-border);
+  border-radius: 12px;
+  padding: 12px 16px;
+  gap: 10px;
+  color: var(--debug-blue-text);
+}
+
+.viewer-controls.skin-debug button {
+  background: #1d344e;
+  border: 0;
+  border-radius: 7px;
+  color: #b7e9ff;
+  padding: 10px 12px;
+  font-size: 16px;
+  font-weight: 650;
+}
+
+.viewer-controls.skin-debug button.viewer-progress-marker {
+  padding: 0;
+  width: 18px;
+  height: 12px;
+  min-width: 0;
+  background: transparent;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+}
+
+.viewer-controls.skin-debug #btn-play {
+  border-color: var(--debug-blue-highlight);
+  color: #102335;
+  background: linear-gradient(110deg, #a9d7ff, #c5b0ff);
+}
+
+.viewer-controls.skin-debug button:hover:not(:disabled) {
+  border-color: var(--debug-blue-highlight);
+  color: #fff;
+  background: #26415e;
+}
+
+.viewer-controls.skin-debug button:disabled {
+  opacity: 0.45;
+}
+
+.viewer-controls.skin-debug label {
+  font-size: 13px;
+  color: var(--debug-blue-muted);
+  gap: 6px;
+}
+
+.viewer-controls.skin-debug select {
+  font-size: 16px;
+  background: #1d344e;
+  border: 1px solid var(--debug-blue-border-soft);
+  border-radius: 7px;
+  color: #b7e9ff;
+  padding: 8px 10px;
+}
+
+.viewer-controls.skin-debug .viewer-progress {
+  height: 6px;
+  border-radius: 3px;
+  background: var(--debug-blue-bg);
+  border: 1px solid var(--debug-blue-border-soft);
+  margin: 0 8px;
+}
+
+.viewer-controls.skin-debug .viewer-progress-fill {
+  background: var(--debug-blue-accent);
+}
+
+.viewer-controls.skin-debug .status {
+  color: var(--debug-blue-muted);
+}
+
+@media (max-width: 900px) {
+  .viewer-controls.skin-debug {
+    padding: 9px 11px;
+    gap: 8px;
+  }
+
+  .viewer-controls.skin-debug button {
+    font-size: 16px;
+    padding: 10px 12px;
+  }
+
+  .viewer-controls.skin-debug label {
+    font-size: 13px;
+  }
+
+  .viewer-controls.skin-debug select {
+    font-size: 16px;
+    padding: 8px 10px;
+  }
+
+  .viewer-controls.skin-debug .viewer-progress {
+    margin: 0 6px;
+  }
+}
+
+/* Responsive adjustments */
+@media (max-width: 768px) {
+  .debug-state-comparison {
+    grid-template-columns: 1fr;
+  }
+
+  .debug-lifecycle-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.viewer-controls.skin-debug #btn-play:hover:not(:disabled) {
+  background: linear-gradient(110deg, #c4e6ff, #d7c8ff);
+  color: #102335;
+}
+.debug-section pre, .debug-state-column pre, .debug-lifecycle-block pre {
+  font-size: 13px;
+  line-height: 1.6;
+  border: 0;
+}
+@media (max-width: 600px) {
+  .debug-lifecycle-body, .debug-frame-info, .debug-victory {
+    padding: 18px;
+  }
+  .debug-lifecycle-item > summary {
+    padding: 16px 18px;
+  }
+}

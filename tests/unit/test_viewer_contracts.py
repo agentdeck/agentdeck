@@ -27,6 +27,11 @@ def test_viewer_smoke_check():
     _run_node("scripts/viewer_smoke_check.js")
 
 
-def test_hidden_signal_reference_stage():
-    """The current Match Surface reference remains factual, pinned, and watchable."""
-    _run_node("tests/viewer/hidden_signal_stage.js")
+def test_viewer_audit_regressions():
+    """Frozen viewer lifecycle, latest selection, and imported-text boundaries."""
+    _run_node("tests/viewer/viewer_audit.js")
+
+
+def test_team_outcome_viewer_contracts():
+    """Current Debug preserves group scope, unclassified teams and legacy outcomes."""
+    _run_node("tests/viewer/team_outcomes.js")

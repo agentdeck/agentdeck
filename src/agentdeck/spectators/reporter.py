@@ -7,6 +7,7 @@ from typing import Any, Dict, List, Optional
 
 from ..core.base.spectator import Spectator
 from ..core.types import Event, EventContext, MatchResult
+from ..utils.outcome import has_team_result_scope, outcome_label
 
 
 class MatchReporter(Spectator):
@@ -174,8 +175,9 @@ class MatchReporter(Spectator):
 
         # Extract turn info
         mechanic = data.get("mechanic")
-        if mechanic != "turn_based":
-            return  # Only report turn-based games for now
+        collected = data.get("step_kind") == "decision"
+        if mechanic != "turn_based" and not collected:
+            return  # Preserve unsupported historical mechanic behavior.
 
         # Get current player from GAMEPLAY event
         player = data.get("player")
@@ -184,7 +186,7 @@ class MatchReporter(Spectator):
 
         # Check if this is phase 0 (first turn) - log first player selection
         phase_index = ctx.get("phase_index", data.get("phase_index", 0))
-        if phase_index == 0 and not self.first_player_selected:
+        if not collected and phase_index == 0 and not self.first_player_selected:
             player_index = self.player_names.index(player) if player in self.player_names else -1
             if player_index >= 0:
                 self.logger.info(f"🎲 First player selected: {player} (index {player_index})")
@@ -208,28 +210,38 @@ class MatchReporter(Spectator):
         turn_number = turn_context.get("turn_number", int(phase_index) + 1)  # 1-based for display
 
         # Log turn header
-        self.logger.info(f"Turn {turn_number}: {player}")
+        self.logger.info(
+            f"Phase {turn_number}: {player} decision collected"
+            if collected
+            else f"Turn {turn_number}: {player}"
+        )
 
         # Show reasoning if available (from ReasoningController)
         if reasoning:
             self.logger.info(f"Reasoning: {reasoning}")
 
-        self.logger.info(f"Action: {action_text}")
+        if collected and data.get("decision_status") == "skipped":
+            self.logger.info("Decision skipped by policy; no parsed Game action")
+        else:
+            self.logger.info(f"{'Collected action' if collected else 'Action'}: {action_text}")
 
         # Show token usage if available in canonical interaction metadata.
         interaction = data.get("interaction") or {}
         usage_info = interaction.get("usage_info") if isinstance(interaction, dict) else None
         if usage_info:
-            prompt_tokens = usage_info.get("prompt_tokens", 0)
-            completion_tokens = usage_info.get("completion_tokens", 0)
-            total_tokens = usage_info.get("total_tokens", 0)
+            prompt_tokens = usage_info.get("prompt_tokens")
+            completion_tokens = usage_info.get("completion_tokens")
+            total_tokens = usage_info.get("tokens", usage_info.get("total_tokens"))
+            prompt_tokens = "unknown" if prompt_tokens is None else prompt_tokens
+            completion_tokens = "unknown" if completion_tokens is None else completion_tokens
+            total_tokens = "unknown" if total_tokens is None else total_tokens
             self.logger.info(
-                "API Usage (this turn): "
+                f"API Usage (this {'decision' if collected else 'turn'}): "
                 f"total_tokens={total_tokens} (prompt={prompt_tokens}, completion={completion_tokens})"
             )
 
         # Show state changes if enabled
-        if self.show_state_changes:
+        if self.show_state_changes and not collected:
             state_before = data.get("state_before", {})
             state_after = data.get("state_after", {})
 
@@ -240,8 +252,21 @@ class MatchReporter(Spectator):
                 self.logger.info(f"Δ {changes}")
 
         # Show turn duration
-        turn_duration = turn_context.get("duration", time.time() - self.turn_start_time)
-        self.logger.info(f"Turn Duration: {turn_duration:.2f}s")
+        turn_duration = turn_context.get("duration", event.duration)
+        if turn_duration is not None:
+            label = "Decision" if collected else "Turn"
+            self.logger.info(f"{label} Duration: {turn_duration:.2f}s")
+
+    def on_phase_resolved(self, event: Event) -> None:
+        """Report the shared transition exactly once, without a single actor."""
+        if not self.logger:
+            return
+        data = event.data
+        self.logger.info(f"Phase {data['phase_index'] + 1} resolved jointly")
+        self.logger.info(f"Participants: {', '.join(data['participants'])}")
+        if self.show_state_changes:
+            changes = self._compute_state_delta(data["state_before"], data["state_after"])
+            self.logger.info(f"Joint state change: {changes}")
 
     def on_player_conclusion(self, event: Event) -> None:
         """Display player conclusion/reflection."""
@@ -262,18 +287,25 @@ class MatchReporter(Spectator):
 
         # Prefer the canonical recorded duration when present. Fall back to
         # observed wall-clock time for legacy or partial results.
-        duration = result.metadata.get("duration")
+        duration = result.metadata.get("duration_seconds", result.metadata.get("duration"))
         if duration is None:
             duration = time.time() - self.match_start_time if self.match_start_time > 0 else 0
 
         # Extract match metadata
-        winner = result.winner or "Draw"
+        outcome = result.metadata.get("outcome")
+        winner = outcome_label(result.winner, result.metadata)
         turns = result.metadata.get("turns", "?")
 
         # Log match end
-        self.logger.info(f"Match {self.match_id} complete")
-        self.logger.info(f"Winner: {winner}")
-        self.logger.info(f"Turns: {turns}")
+        self.logger.info(f"Match {self.match_id} {outcome or 'complete'}")
+        label = "Team outcomes" if has_team_result_scope(result) else "Winner"
+        self.logger.info(f"{label}: {winner}")
+        if "resolved_phase_count" in result.metadata:
+            self.logger.info(f"Decision slots: {result.metadata.get('decision_count', '?')}")
+            self.logger.info(f"Observed phases: {turns}")
+            self.logger.info(f"Resolved phases: {result.metadata['resolved_phase_count']}")
+        else:
+            self.logger.info(f"Turns: {turns}")
         self.logger.info(f"Duration: {float(duration):.2f}s")
 
     def _compute_state_delta(self, before: Dict[str, Any], after: Dict[str, Any]) -> str:

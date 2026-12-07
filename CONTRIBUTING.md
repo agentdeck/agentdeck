@@ -38,6 +38,17 @@ design; Measures derive deterministic values; Evidence binds those values to
 exact inputs; and Findings remain explicit authored interpretations. The
 execution kernel never imports or infers Research meaning.
 
+Callers include people working directly with Python or the CLI and products
+whose users never see AgentDeck. Both use the same public composition and
+artifact contracts. Human-authored and Assistant-authored components carry the
+same responsibilities; neither needs a product-specific execution path.
+
+AgentDeck supplies mechanisms and inspectable facts. Downstream products own
+their conversational experience, accounts, access policy, wallets, pricing,
+and permission to spend. Research authors own the suitability of a method and
+the interpretation of its results. A valid execution or Evidence artifact does
+not certify those judgments.
+
 **For complete architectural principles**, see [SPEC.md](specs/SPEC.md) §3.
 
 ### Repository Layout
@@ -86,7 +97,17 @@ AgentDeck marries modern software engineering best practices with the timeless U
 - **Clarity Over Cleverness**: Write code for humans first
   > *Unix Rule of Clarity*: Clarity is better than cleverness
 
-- **Don't Repeat Yourself (DRY)**: Eliminate duplication
+- **KISS — Keep It Simple**: Prefer the smallest coherent contract that lets a
+  caller complete real work. Evaluate concepts, lifecycle states, dependencies,
+  and competing authorities as well as lines of code.
+
+- **YAGNI — You Aren't Gonna Need It**: Earn abstractions, registries, extension
+  points, and policies through demonstrated caller needs. This applies to specs
+  and contributor instructions as well as implementation.
+
+- **Don't Repeat Yourself (DRY)**: Share behavior when its responsibility and
+  semantics are the same. Similar code alone does not justify a common domain
+  abstraction. Prefer direct composition through existing contracts.
 
 ### Robustness & Data Flow
 
@@ -100,134 +121,154 @@ AgentDeck marries modern software engineering best practices with the timeless U
 
 AgentDeck supports:
 
-- **Rapid Execution**: Can callers run a Game in <5 lines of code?
+- **Usable Public Composition**: Can callers prepare, execute, inspect, and
+  continue a concrete case through documented APIs and artifacts, without
+  importing internals or reproducing framework logic?
 - **Controlled Reproducibility**: Deterministic framework behavior via seeded RNG
 - **Flexibility**: Support different input formats (text/image/JSON)
 - **Execution Truth**: Comprehensive event emission and canonical recording
-- **Interoperability**: Components plug together without glue code
+- **Interoperability**: Components compose through explicit contracts;
+  bindings preserve meaning as well as data shape
+
+### Make It Work, Make It Right, Make It Fast
+
+- **Work:** complete a concrete caller journey using the public surface,
+  canonical outputs, and an honest account of unsupported behavior.
+- **Right:** establish coherent responsibilities, failure behavior,
+  compatibility, and recovery; simplify the contract using what the case taught.
+- **Fast:** optimize measured latency, throughput, memory, or cost while
+  preserving the established semantics.
+
+Execution truth, provider-call custody, and artifact integrity apply from the
+first execution that depends on them. A narrow implementation can satisfy
+these guarantees without anticipating every future caller or environment.
+
+The Agentic Edge reproduction is a useful acceptance case for composition,
+Records, Measures, Evidence, and Findings. Its model roster, phases, metrics,
+and expected results belong to the study package. General framework contracts
+must not encode its ladder or a downstream product's workflow. A continuation
+with new Players or a changed Game should exercise the same public contracts.
+
+### Diagnose at the Responsible Layer
+
+Before adding a permanent check or obligation, determine whether the failure
+came from environment setup, API misuse, integration, domain judgment, or a
+missing framework guarantee. Fix the responsible layer and state the exact
+assurance provided. A hash establishes identity within its declared scope;
+mechanical validation does not establish research validity.
+
+Keep study-specific rules, behavioral Measures, and acceptance fixtures in
+their owning components. Promote a reusable primitive when concrete cases
+demonstrate a common responsibility that existing composition cannot express
+cleanly. A new Game, provider, or product should not require the execution
+kernel to recognize its name.
+
+### Preserve Facts and the Meaning of Derivations
+
+Records describe execution. Measures compute from identified inputs. Evidence
+binds the procedure, inputs, and results. Findings attribute interpretations.
+Research remains downstream and optional for callers who only need execution
+and observation. Existing Records can support new analysis without new matches.
+
+Preserve exact source and configuration identities within their declared scope,
+and expose enough information for downstream products to explain reuse and
+differences. Product fork and sharing policy stays downstream. Changing a Game,
+Player configuration, or Measure may change comparability; structural
+compatibility alone does not establish semantic equivalence or causal support.
+
+Distinguish replay of a Record, reproduction of a derivation, and new execution.
+Seeded framework behavior does not promise identical future provider responses.
+Historical, local-policy, pilot, and main-study inputs retain their scope.
+Reported participant rationale remains a declared response, not proof of
+internal cognition. Unknown or inapplicable cost is not fabricated as zero;
+provider cost remains separate from downstream prices, margins, and credits.
 
 ---
 
 ## Contribution Workflow
 
-AgentDeck follows a **strict spec-first approach**: **No implementation without approved specifications.**
+AgentDeck follows **spec-first development**: **No implementation without
+approved specifications. No exceptions.** Specifications are the source of
+truth; the codebase is derived from them. Maintainers define and approve the
+behavior in specs before delegating implementation.
 
-### Why Spec-Driven?
+Before implementing, identify the approved spec covering the behavior. New or
+changed behavior outside that coverage requires specification and approval
+first. Ambiguities about behavior return to the specification before being
+resolved in code.
 
-**Benefits:**
-1. **Prevents Drift** - Specs keep us aligned on requirements before coding
-2. **Enables AI Collaboration** - AI assistants can implement from clear specs
-3. **Reduces Rework** - Catch design issues in specs, not in code
-4. **Team Alignment** - Everyone agrees on "what" before debating "how"
-5. **Living Documentation** - Specs stay current with implementation
-6. **Quality** - Specs define success criteria upfront
+Maintainers stage development changes in a private integration repository before
+public promotion. Publishing a release or updating the public repository requires
+separate, explicit authorization.
 
-**Without specs:**
-- ❌ Implementation drift (wrong approach)
-- ❌ Rework (build wrong thing, then rebuild)
-- ❌ Team misalignment (different mental models)
-- ❌ Missing edge cases
-- ❌ Incomplete testing
-
----
+Code, contracts, branch names, commit subjects and release metadata describe
+AgentDeck responsibilities. Consumer branding, product plugins and host-specific
+onboarding belong to their owning repositories. Integrations consume AgentDeck's
+public interfaces; the engine does not acquire a dependency on the consumer.
+The public checkout follows its remote release state while development remains
+in the Workbench. Preserve historical Records and release evidence unchanged.
 
 ### The Three-Phase Process
 
-Every feature/task follows this workflow:
+Identify specification coverage before starting a change:
 
-```
+| Change | Specification coverage |
+| --- | --- |
+| New or changed behavior, including an experiment or prototype | An approved spec or amendment covering the outcome, boundaries, and acceptance; small behavior can use a small spec |
+| Utility, CRUD wrapper, or pass-through adapter | The approved spec of its owning component; specify and approve any uncovered behavior first |
+| Bug fix restoring approved behavior, mechanical refactor, or editorial change | Existing approved contract plus a clear change description and appropriate validation |
+
+Coverage does not require a separate document for every file, function, or
+refactor. Existing approval remains valid within its scope. A design note can
+support discussion; it does not replace an approved specification.
+
+New or changed specifications follow this workflow before implementation:
+
+```text
 Phase A: Specification → Phase B: Implementation → Phase C: Testing & Validation
 ```
 
 #### Phase A: Specification Work
 
-**Goal**: Define **what** we're building with consensus
+Define the caller problem and the guarantees before choosing implementation.
 
-**Process**:
-1. **Draft specs** following [Writing Specifications](#writing-specifications) guidelines
-   - Create draft in `specs/drafts/SPEC-<component>-v<version>.md`
-   - Drafts stay in `drafts/` until approval
-2. **Review** - Relevant contributors review the spec
-   - Check product/user perspective
-   - Check technical feasibility
-   - Check pragmatic implementability and edge cases
-3. **Incorporate feedback** - Refine specs based on reviews
-   - Update draft in `specs/drafts/`
-4. **Maintainer gate** - **A maintainer must approve before Phase B**
-   - AgentDeck is currently maintainer-led while the contributor model evolves
-   - Once approved, move spec from `drafts/` to `specs/`
-   - Update version in main spec file (or create new file for major versions)
+1. Draft in `specs/drafts/` using the [guidelines](specs/GUIDELINES.md).
+2. Identify responsibilities, inputs/outputs, invariants, failures,
+   compatibility, non-goals, and acceptance evidence.
+3. Review caller usefulness, technical feasibility, semantic weight, and
+   consistency with existing contracts; incorporate the feedback.
+4. Obtain maintainer approval before implementing new or changed behavior. Move the
+   approved spec into `specs/` and record its approval and version.
 
-**Deliverables**:
-- Approved SPEC-*.md files in `specs/` (moved from `drafts/`)
-- Updated related specs for consistency
-- Approval state documented (in commit message)
-
-**Exit Criteria**:
-- [ ] Specs follow `specs/GUIDELINES.md`
-- [ ] All invariants documented (e.g., GB1-GB6)
-- [ ] All success criteria defined
-- [ ] All edge cases addressed
-- [ ] A maintainer confirms requirements are met
-- [ ] Technical soundness confirmed
-- [ ] Implementability confirmed
-
----
+Exit when the approved contract is coherent, implementable, and has explicit
+success criteria. Reuse existing approval for work that remains in its scope.
 
 #### Phase B: Implementation Work
 
-**Goal**: Build exactly what the specs define
+Implement the approved behavior through existing component boundaries.
 
-**Process**:
-1. **Implement** - Write code matching specs exactly
-   - Follow method signatures exactly (parameter names matter)
-   - Enforce all invariants (GB1-GB6, EI1-EI3, etc.)
-   - Match behavior precisely (no creative interpretation)
-2. **Code review** - Reviewers check implementation
-   - Verify spec compliance
-   - Catch implementation bugs
-   - Suggest improvements
-3. **Iterate** - Fix issues found in review
-4. **Approval** - Review is completed
+- Preserve public signatures and invariants; private implementation choices
+  remain open within those guarantees.
+- Add meaningful tests alongside the changed behavior and keep exports and
+  runnable examples consistent.
+- Review the change and resolve findings. If the proposed behavior changes a
+  guarantee, resolve that contract decision before implementing it.
 
-**Deliverables**:
-- Working implementation (code files)
-- Updated tests (verify spec compliance)
-- Updated imports/exports (package integrity)
-
-**Exit Criteria**:
-- [ ] Code matches spec exactly
-- [ ] All invariants enforced
-- [ ] Tests pass
-- [ ] No regressions (existing tests still pass)
-- [ ] Review completed
-
-**⚠️ BLOCKED until Phase A complete** (approved specs required)
-
----
+Exit when implementation matches the contract, relevant checks pass, and
+review is complete. A favorable local result does not silently expand scope.
 
 #### Phase C: Testing & Validation
 
-**Goal**: Verify implementation meets all success criteria
+Verify each affected guarantee at the layer that can establish it.
 
-**Process**:
-1. **Unit testing** - Test individual components
-2. **Integration testing** - Test component interactions
-3. **Live API testing** - Test with real LLM providers (if applicable)
-4. **Success criteria verification** - Check all Phase A criteria met
-5. **Edge case testing** - Verify defensive behavior
+- Exercise normal operation, integration boundaries, failures, and recovery.
+- Use bounded, explicitly authorized live provider calls when the changed
+  guarantee needs live evidence; keep them separate from offline tests.
+- Compare results with the acceptance criteria and record what was actually
+  checked, including skipped checks, unresolved warnings, and limits.
 
-**Deliverables**:
-- Passing test suite
-- Live validation results (if applicable)
-- Success criteria confirmation
-
-**Exit Criteria**:
-- [ ] All tests pass (unit + integration)
-- [ ] All success criteria met
-- [ ] Live validation successful (if applicable)
-- [ ] No regressions introduced
-- [ ] Results validated
+Exit when required checks pass and acceptance evidence supports the claimed
+scope. Technical validation and research interpretation remain distinct.
 
 ---
 
@@ -235,20 +276,18 @@ Phase A: Specification → Phase B: Implementation → Phase C: Testing & Valida
 
 Specifications define contracts that both humans and AI agents implement. They are the source of truth for AgentDeck components.
 
-### When to Write a Spec
+### Specification Coverage
 
-**Write a full spec for:**
-- Components with cross-cutting impact
-- Non-trivial lifecycle or state machines
-- Public or stable APIs
-- Components requiring reproducibility/observability guarantees
-- Anything with subtle invariants that tests must verify
+Every implemented behavior needs coverage by an approved specification.
+Utilities, CRUD wrappers, and pass-through adapters use the approved spec of
+their owning component. Type hints, docstrings, and tests support that contract;
+they do not replace it. When the behavior is not covered, amend the appropriate
+spec or create one and obtain approval before implementation.
 
-**Skip full specs for:**
-- Simple utilities documented by type hints
-- CRUD wrappers with no business logic
-- Rapid prototypes (use design notes instead)
-- Thin pass-through adapters
+Keep specifications as small as the behavior allows, including experiments.
+Retain the responsibilities, invariants, failure modes, and acceptance needed
+for the scope. Behavior-restoring fixes and mechanical refactors reuse existing
+coverage; they do not need duplicate specs or another approval for that scope.
 
 ### Specification Template
 
@@ -339,7 +378,7 @@ invariants needed to make the contract honest and testable.
 - **Other specs**: `SPEC-CONSOLE §4.2`
 - **Source files**: `[src/agentdeck/core/console.py](src/agentdeck/core/console.py)`
 - **Examples**: `[examples/games/auction.py](examples/games/auction.py)`
-- **Philosophy**: `` `SPEC.md` §3.1`` or `` `AGENTS.md` §2.1``
+- **Philosophy**: `` `SPEC.md` §3.1`` or `` `SPEC.md` §3.2``
 
 #### Voice & Tense
 
@@ -401,7 +440,8 @@ Before marking a spec "Final":
 
 ### General Guidelines
 
-1. **Follow the spec exactly** - No creative interpretation
+1. **Honor the contract** - Preserve its guarantees; private implementation
+   choices remain yours within the authorized scope
 2. **Reference SPEC.md §3** - Ensure code aligns with architectural principles
 3. **Test as you go** - Write tests alongside implementation
 4. **Document your code** - Clear docstrings, type hints
@@ -413,38 +453,16 @@ Games define rules and win conditions for matches.
 
 **Requirements:**
 - Extend an existing game mechanic or create new one
-- Implement only 4 required methods: `instructions`, `setup`, `update`, `status`
+- Implement or inherit `setup`, `get_view`, `update`, and `status`, the
+  mechanic's `run` contract, and the required descriptive properties
 - Use simple dictionary state (no complex objects)
-- Follow **SPEC-GAME v1.0.0** contract
+- Follow the current [Game contract](specs/SPEC-GAME.md), including RNG,
+  per-player information filtering, effective configuration, and scoped identity
 - Test with `MockPlayer` before LLM players
 
-**Example structure:**
-```python
-from agentdeck import Game, GameStatus
-
-class MyGame(Game):
-    def setup(self, players: List[str], seed: int) -> Dict[str, Any]:
-        """Initialize game state."""
-        return {"score": {p: 0 for p in players}}
-
-    def get_view(self, state: Dict[str, Any], player: str) -> Dict[str, Any]:
-        """Generate player-specific view (includes narrative)."""
-        return {
-            "instructions": "Choose your action...",
-            "state": state,
-            "player": player
-        }
-
-    def update(self, state: Dict[str, Any], player: str,
-               action: ActionResult) -> Dict[str, Any]:
-        """Apply action to state."""
-        # Modify state here (framework handles immutability)
-        return state
-
-    def status(self, state: Dict[str, Any]) -> GameStatus:
-        """Check if game is over."""
-        return GameStatus(is_over=False)
-```
+Use the runnable [examples](examples/README.md) and the component spec for
+current signatures. Keep executable examples in their owning files instead of
+maintaining a second, incomplete authoring contract in this guide.
 
 ### Adding a Player Type
 
@@ -453,7 +471,11 @@ prompt → raw response → Controller → action lifecycle.
 
 **Requirements:**
 - Extend `LLMPlayer` for API-based models; extend `Player` only when the response source is not an LLM provider
-- Provider-backed Players use `src/agentdeck/config/pricing.yaml` for cost tracking and implement bounded retry policy
+- Provider-backed Players preserve actual usage and pricing context, use the
+  structured estimator described in [SPEC-PRICING](specs/SPEC-PRICING.md), and
+  implement bounded retry policy. A partial estimate retains its known subtotal;
+  incomplete or unavailable total cost stays null. The legacy two-number pricing
+  helpers do not establish a complete execution cost.
 - Provider-free Players MUST omit inapplicable model, provider, token, and pricing metadata rather than fabricating zero values
 - Follow the current **SPEC-PLAYER** three-phase lifecycle
 - Support handshake, turn, and conclusion phases
@@ -470,14 +492,17 @@ prompt → raw response → Controller → action lifecycle.
 Controllers parse AI responses into structured results.
 
 **Requirements:**
-- Extend `HandshakeController` or `ActionController`
-- Provide format instructions via `get_format_instructions()`
-- Parse robustly (handle malformed responses)
-- Follow **SPEC-CONTROLLER v1.0.0** or later
+- Extend the unified `Controller` or an existing Controller subclass
+- Provide turn format instructions via `get_format_instructions()` and return
+  `ParseResult` from `parse()`; preserve raw responses and explicit failures
+- Reuse or override `validate_handshake()` and its matching
+  `get_handshake_format_instructions()`; conclusion parsing is optional
+- Follow the current [Controller contract](specs/SPEC-CONTROLLER.md)
 
-**Two types:**
-- **HandshakeController**: Parses handshake acknowledgments → `HandshakeResult`
-- **ActionController**: Parses turn actions → `ActionResult`
+One Controller handles all three phases. Handshake validation returns
+`HandshakeResult`; turn parsing returns `ParseResult`, which the Player converts
+to `ActionResult` or surfaces as `ActionParseError`. Parsing an explicit action
+and satisfying the requested whole-response format are separate outcomes.
 
 ### Adding a Spectator
 
@@ -487,7 +512,7 @@ Spectators observe matches without interfering.
 - Implement only needed event handlers (duck typing)
 - Never affect gameplay (read-only)
 - Handle errors gracefully
-- Follow **SPEC-SPECTATOR v1.0.0**
+- Follow the current [Spectator contract](specs/SPEC-SPECTATOR.md)
 
 **Common handlers:**
 - `on_match_start()`, `on_match_end()`
@@ -502,15 +527,34 @@ Renderers format game state for Player consumption.
 - Transform state into the declared Player-facing view
 - Support different modalities (text/JSON/image)
 - NO format instructions (that's Controller's job)
-- Follow renderer contract in SPEC.md
+- Follow the current [Renderer contract](specs/SPEC-RENDERER.md); spectator
+  presentation and Player-facing information have different responsibilities
+
+### Adding Research Behavior
+
+- Use the current [Study](specs/SPEC-STUDY.md) and
+  [Assembly](specs/SPEC-ASSEMBLY.md) contracts to bind intent and composition.
+- Implement new deterministic derivation through a
+  [Measure](specs/SPEC-MEASURE.md), with declared inputs, parameters, and
+  applicability. Domain-specific interpretation stays out of the kernel.
+- Bind computed results to identified inputs through
+  [Evidence](specs/SPEC-EVIDENCE.md). Attribute interpretation through
+  [Findings](specs/SPEC-FINDING.md) and their exact citations.
+- Verify retained Records and non-destructive migrations when reproducing
+  historical work. Derivations identify their inputs and procedure; reanalysis
+  never relabels source Records as new executions.
+- Verify what a Measure means when its environment changes. Reusing its name
+  or output schema is insufficient evidence of comparability.
 
 ### Common Pitfalls to Avoid
 
-1. ❌ **Don't mutate state directly** - Use `copy.deepcopy()`
+1. ❌ **Don't mutate observation snapshots** - Follow each method's contract:
+   `get_view` preserves its input; `update` may change state as SPEC-GAME permits
 2. ❌ **Don't add game logic to Players** - Keep them separate
 3. ❌ **Don't make Spectators affect gameplay** - They are read-only
 4. ❌ **Don't skip event emissions** - Replays depend on them
-5. ❌ **Don't skip specs** - No "let's just try this" implementation
+5. ❌ **Don't bypass spec-first** - Identify approved specification coverage
+   before implementing; resolve uncovered behavior in the spec first
 
 ---
 
@@ -530,15 +574,24 @@ def test_gb1_setup_returns_dict():
     assert isinstance(state, dict)
 ```
 
-### Required Tests
+### Required Validation
 
-Run this command before any commit:
+Run tests appropriate to the affected guarantees and dependency boundaries.
+Use the full offline CI suite for cross-cutting runtime changes and release
+validation. Editorial changes require text, link, and consistency review;
+they do not require provider calls or the runtime suite.
 
-```bash
-pytest tests/
-```
+Tests must be capable of detecting meaningful contract violations rather than
+mirroring implementation details. Cover failure and recovery where those are
+part of the guarantee. Run live acceptance separately when recorded examples
+or mocks cannot establish the changed provider behavior; obtain authorization
+for its exact scope and budget first.
 
-All tests MUST pass without warnings.
+All required checks must pass. Diagnose new warnings and document unresolved
+ones; do not silently suppress them or report a warning-bearing run as clean.
+Report the exact scope tested, skipped checks, and remaining limits. Technical
+conformance does not establish that a downstream UI is understandable or that
+a study's hypothesis is supported.
 
 ### Local Development Setup
 
@@ -574,7 +627,7 @@ pytest --cov=agentdeck tests/
 ### Running Examples
 
 ```bash
-# Zero-dependency sanity check (no API keys required)
+# Provider-free sanity check (no provider SDKs or API keys required)
 python examples/mock_demo.py
 
 # Provider-backed examples (set provider env vars first)
@@ -608,20 +661,22 @@ Before submitting a PR, verify:
 - [ ] Follows **SPEC.md §3** design principles
 - [ ] Single responsibility maintained
 - [ ] Separation of concerns enforced
-- [ ] Code matches spec exactly (no creative interpretation)
+- [ ] Behavior honors the governing contract; private choices preserve it
+- [ ] Public composition solves a demonstrated caller need without leaking
+      product policy or study-specific rules into the kernel
 
 ### Implementation Quality
-- [ ] State changes use deep copy (immutability)
+- [ ] State transitions and observation snapshots follow their own mutability contracts
 - [ ] Events properly emitted (observability)
 - [ ] Deterministic RNG used where needed (reproducibility)
 - [ ] Error handling follows spec error contracts
 - [ ] No unnecessary complexity added
 
 ### Testing
-- [ ] All tests pass (unit + integration)
+- [ ] Required checks pass; their scope and unresolved warnings are reported
 - [ ] All spec invariants tested
 - [ ] No regressions introduced
-- [ ] New tests added for new functionality
+- [ ] Changed guarantees have meaningful acceptance evidence
 
 ### Documentation
 - [ ] Specs updated if behavior changed
@@ -630,7 +685,7 @@ Before submitting a PR, verify:
 - [ ] Public docs updated if needed
 
 ### Process
-- [ ] Phase A complete (specs approved) before implementation
+- [ ] Approved specs cover the behavior; new or changed behavior completed Phase A
 - [ ] Code review completed and approved
 - [ ] All exit criteria met for current phase
 
@@ -638,65 +693,27 @@ Before submitting a PR, verify:
 
 ## Anti-Patterns (What NOT to Do)
 
-### ❌ Anti-Pattern 1: "Let's just try this"
-
-**Wrong:**
-```
-Contributor: "I'll port pricing.py and we can adjust the spec later"
-```
-
-**Right:**
-```
-Contributor: "Let me write SPEC-PRICING first, get review, then implement"
-```
-
-### ❌ Anti-Pattern 2: "Specs are bureaucracy"
-
-**Wrong:**
-```
-Attitude: "Specs slow us down, let's just code and document later"
-```
-
-**Right:**
-```
-Attitude: "Specs save time by catching issues before coding"
-```
-
-### ❌ Anti-Pattern 3: Implementation drift
-
-**Wrong:**
-```
-Contributor changes behavior from the spec
-Contributor: "I thought this was better"
-```
-
-**Right:**
-```
-Contributor: "Spec says X, but I think Y is better. Let me update the spec
-and get review first"
-```
-
-### ❌ Anti-Pattern 4: Skip review
-
-**Wrong:**
-```
-Contributor: "This spec looks good to me, moving to implementation"
-(Without review)
-```
-
-**Right:**
-```
-Contributor: "SPEC-PRICING draft ready for review."
-```
+- **Implementation drift:** changing a guarantee while coding and documenting
+  it afterward. Resolve the contract decision before introducing the change.
+- **Speculative completeness:** adding a framework or lifecycle because a
+  future product might need it. Start from a demonstrated caller problem.
+- **Acceptance-case leakage:** making the kernel recognize FixedDamage,
+  a specific model, or a product journey to satisfy one acceptance fixture.
+- **False assurance:** treating schema validation, a hash, or a successful
+  replay as proof that a method measures the intended behavior.
+- **Process expansion:** requiring new approval for an already approved scope,
+  or a duplicate spec for a helper covered by its owning component's contract.
+- **Silent promotion:** treating an exploratory draft or working example as a
+  supported public contract without the corresponding review and validation.
 
 ---
 
 ## Quick Reference: Component Checklist
 
 ### For Games:
-- [ ] Implements `instructions`, `setup`, `update`, `status`
+- [ ] Implements or inherits the current Game methods, mechanic, and descriptive properties
 - [ ] Uses dictionary state
-- [ ] Follows SPEC-GAME v1.0.0
+- [ ] Follows [SPEC-GAME](specs/SPEC-GAME.md)
 - [ ] Tested with MockPlayer
 
 ### For Players:
@@ -707,16 +724,17 @@ Contributor: "SPEC-PRICING draft ready for review."
 - [ ] Follows the current SPEC-PLAYER
 
 ### For Controllers:
-- [ ] Extends `HandshakeController` or `ActionController`
+- [ ] Extends `Controller` or an existing Controller subclass
 - [ ] Provides format instructions
-- [ ] Parses responses robustly
-- [ ] Follows SPEC-CONTROLLER v1.0.0+
+- [ ] Returns `ParseResult` for turns and preserves explicit parse failures
+- [ ] Keeps handshake validation and format instructions consistent
+- [ ] Follows [SPEC-CONTROLLER](specs/SPEC-CONTROLLER.md)
 
 ### For Spectators:
 - [ ] Implements needed event handlers only
 - [ ] Read-only (no gameplay interference)
 - [ ] Error handling included
-- [ ] Follows SPEC-SPECTATOR v1.0.0
+- [ ] Follows [SPEC-SPECTATOR](specs/SPEC-SPECTATOR.md)
 
 ---
 
@@ -770,6 +788,6 @@ Planning docs are **temporal artifacts** that become outdated. Relying on them f
 
 ---
 
-**Remember**: Specs first, code second. No exceptions.
-
-The spec-driven approach ensures quality, enables AI collaboration, and prevents costly rework. Following this process makes AgentDeck a better execution substrate for everyone.
+Use approved specifications for all implemented behavior, including experiments.
+Reuse existing coverage and keep contracts as small as the caller's complete
+outcome allows.

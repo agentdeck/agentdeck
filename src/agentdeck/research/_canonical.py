@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import tempfile
 from pathlib import Path
@@ -31,16 +32,24 @@ def sha256_file(path: Path) -> str:
 
 def freeze_json(value: Any) -> Any:
     if isinstance(value, Mapping):
-        return MappingProxyType({str(key): freeze_json(item) for key, item in value.items()})
+        if any(not isinstance(key, str) for key in value):
+            raise ValueError("Canonical JSON object keys must be strings")
+        return MappingProxyType({key: freeze_json(item) for key, item in value.items()})
     if isinstance(value, (list, tuple)):
         return tuple(freeze_json(item) for item in value)
-    return value
+    if value is None or isinstance(value, (str, bool, int)):
+        return value
+    if isinstance(value, float) and math.isfinite(value):
+        return value
+    raise ValueError("Canonical JSON requires finite JSON values")
 
 
 def thaw_json(value: Any) -> Any:
     if isinstance(value, Mapping):
-        return {str(key): thaw_json(item) for key, item in value.items()}
-    if isinstance(value, tuple):
+        if any(not isinstance(key, str) for key in value):
+            raise ValueError("Canonical JSON object keys must be strings")
+        return {key: thaw_json(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
         return [thaw_json(item) for item in value]
     return value
 

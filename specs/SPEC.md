@@ -1,8 +1,8 @@
 # AgentDeck Implementation Specification
 
-**Version**: 2.7 (Execution Failure Fidelity + Research Traceability)
+**Version**: 2.8 (Local distribution + programmable runtime)
 **Status**: Active
-**Last Updated**: 2026-09-04
+**Last Updated**: 2026-10-22
 **Purpose**: Navigation hub for AgentDeck architecture and component specifications
 
 > This document provides high-level orientation for AgentDeck's design philosophy, architecture, and navigation to detailed component specifications. For implementation details, consult the component specs linked below.
@@ -65,6 +65,24 @@ identified Record corpora; Evidence binds derivations to exact inputs; Findings
 remain explicit authored interpretations. Research MUST NOT mutate Records or
 cause the execution kernel to import Research meaning.
 
+### 1.5 Local distribution
+
+AgentDeck remains an importable Python library. A portable distribution MUST
+execute newly authored Game modules using its own CPython, without global
+Python, Node.js, package managers, remote execution, or AgentDeck credentials.
+Versioned specs and examples travel with the library. These canonical contracts
+support independent integrators and leave composition and tool choice to callers. Agents
+assess existing capabilities before adding code; the SDK remains fully available.
+
+- [SPEC-DOCS](SPEC-DOCS.md): packaged canonical specs and discovery.
+- [SPEC-RUNTIME](SPEC-RUNTIME.md): portable interpreter, locked dependencies and artifacts.
+- [SPEC-LOCAL-SETUP](SPEC-LOCAL-SETUP.md): host preparation and local lifecycle.
+- [SPEC-LOCAL-SAFETY](SPEC-LOCAL-SAFETY.md): credentials and interruption boundaries.
+
+Distribution changes MUST preserve the existing Game, Assembly, Record,
+Replay, Study, Measure, Evidence and Finding contracts. A local interpreter is
+not a security sandbox. Unsupported or untested targets MUST remain explicit.
+
 ---
 
 ## 2. Architecture Overview
@@ -112,10 +130,10 @@ The system uses an event-driven architecture where:
 ```
 session_start
   └── batch_start
+      ├── player_handshake_start         # per player, before gameplay (mandatory)
+      ├── player_handshake_complete      # per player, on acceptance
+      ├── player_handshake_abort         # per player, on rejection
       └── match_start
-          ├── player_handshake_start     # per player, before gameplay (mandatory)
-          ├── player_handshake_complete  # per player, on acceptance
-          ├── player_handshake_abort     # on rejection or unavailability
           ├── gameplay                   # canonical GameplayEventData payload
           ├── player_action_parse_failed # optional, emitted before policy handling
           ├── <custom domain events>     # snake_case strings from games
@@ -125,7 +143,7 @@ session_start
   └── session_end
 ```
 
-**Critical ordering** (per [SPEC-CONSOLE](SPEC-CONSOLE.md) §6.6 E1): MATCH_START MUST precede handshake events so incomplete handshakes retain a canonical Record. Conclusion events occur after final gameplay turn but before MATCH_END.
+**Critical ordering** (per [SPEC-CONSOLE](SPEC-CONSOLE.md) §6.6 E1): Handshake events MUST precede MATCH_START. Conclusion events occur after final gameplay turn but before MATCH_END.
 
 ### 2.3 Three-Phase Player Lifecycle
 
@@ -205,37 +223,48 @@ All component specifications follow the lean spec format with numbered invariant
 
 | Component | Version | Status | Description |
 |-----------|---------|--------|-------------|
-| [AgentDeck](SPEC-AGENTDECK.md) | 0.3.1 | Final | Public API facade for the framework |
-| [Console](SPEC-CONSOLE.md) | 0.12.0 | Final | Execution engine for session/match lifecycle |
-| [Observability / EventBus](SPEC-OBSERVABILITY.md) | 2.0.0 | Final | Event distribution, emission responsibilities, and spectator routing |
-| [Gameplay Event Data](SPEC-GAMEPLAY-EVENT-DATA.md) | 2.1.0 | Final | Canonical decision attribution and provider-call payload shared by live, Record, and replay |
-| [Game](SPEC-GAME.md) | 0.10.0 | Final | Game author contract plus effective configuration and implementation identity |
-| [Player](SPEC-PLAYER.md) | 1.5.0 | Final | Provider-neutral three-phase lifecycle with explicit interaction provenance |
-| [Controller](SPEC-CONTROLLER.md) | 1.4.0 | Final | Strict explicit action declaration and lifecycle parsing contract |
-| [Renderer](SPEC-RENDERER.md) | 0.4.0 | Final | State formatting for AI consumption |
-| [Spectator](SPEC-SPECTATOR.md) | 2.1.0 | Final | Read-only execution observation interface |
+| [AgentDeck](SPEC-AGENTDECK.md) | 0.5.0 | Final | Public API facade for the framework |
+| [Console](SPEC-CONSOLE.md) | 0.15.1 | Final | Execution engine for session/match lifecycle |
+| [Observability / EventBus](SPEC-OBSERVABILITY.md) | 2.1.0 | Final | Event distribution, emission responsibilities, and spectator routing |
+| [Gameplay Event Data](SPEC-GAMEPLAY-EVENT-DATA.md) | 2.2.0 | Final | Canonical decision attribution and provider-call payload shared by live, Record, and replay |
+| [Game](SPEC-GAME.md) | 0.12.0 | Final | Game author contract plus effective configuration and implementation identity |
+| [Player](SPEC-PLAYER.md) | 1.7.0 | Final | Provider-neutral three-phase lifecycle with explicit interaction provenance |
+| [Interaction](SPEC-INTERACTION.md) | 1.0.0 | Final | Shared phase response contracts, choices and preflight coverage |
+| [Controller](SPEC-CONTROLLER.md) | 1.6.0 | Final | Strict explicit action declaration and lifecycle parsing contract |
+| [Renderer](SPEC-RENDERER.md) | 0.3.2 | Final | State formatting for AI consumption |
+| [Spectator](SPEC-SPECTATOR.md) | 2.3.0 | Final | Read-only execution observation interface |
 
 ### 4.2 Infrastructure Components
 
 | Component | Version | Status | Description |
 |-----------|---------|--------|-------------|
-| [Recorder](SPEC-RECORDER.md) | 2.6.0 | Final | Canonical Records with complete execution and provider-call provenance |
+| [Assembly](SPEC-ASSEMBLY.md) | 0.6.3 | Final | Sealed composition, run selection and durable dispatch facts |
+| [Preparation](SPEC-PREPARATION-CONFIGURATION.md) | 0.3.3 | Final | Static reports and durable Session identity |
+| [Composition Provenance](SPEC-COMPOSITION-PROVENANCE.md) | 1.0.0 | Final | Components, template sources and execution binding |
+| [Recording Integrity](SPEC-RECORDING-INTEGRITY.md) | 1.0.0 | Final | Usage coverage, partial outcomes and delivery |
+| [Recording Recovery](SPEC-RECORDING-RECOVERY.md) | 1.0.1 | Final | Preserved Batch and Session facts after interruption |
+| [TypeSafe](SPEC-TYPESAFE.md) | 1.1.0 | Final | Native structured static decisions and custody |
+| [Recorder](SPEC-RECORDER.md) | 2.10.1 | Final | Canonical Records with complete execution and provider-call provenance |
 | [Game Version Provenance](SPEC-GAME-VERSION-PROVENANCE.md) | 0.1.0 | Final | Portable, scoped Game implementation identity |
-| [ReplayEngine](SPEC-REPLAY.md) | 2.0.0 | Final | Exact replay of canonical event payloads |
-| [PromptBuilder](SPEC-PROMPT-BUILDER.md) | 0.5.0 | Final | Template-driven prompt composition |
-| [Turn-Based Mechanic](SPEC-GAME-MECHANIC-TURN-BASED.md) | 2.0.0 | Final | TurnBasedGame + TurnLoop helper using MatchRuntime |
-| [MatchRuntime](SPEC-MATCH-RUNTIME.md) | 1.1.0 | Final | Per-match infrastructure context (`runtime`) |
-| [Pricing](SPEC-PRICING.md) | 1.0.1 | Final | Cost tracking system for LLM usage |
-| [LLM](SPEC-LLM.md) | 1.5.0 | Final | LLM provider integration and exact SDK-call audit contract |
-| [Provider Call Custody](SPEC-PROVIDER-CALL-CUSTODY.md) | 0.1.0 | Final | Volatile or durable provider-call custody before downstream interpretation |
+| [ReplayEngine](SPEC-REPLAY.md) | 2.3.0 | Final | Exact replay of canonical event payloads |
+| [PromptBuilder](SPEC-PROMPT-BUILDER.md) | 0.5.1 | Final | Template-driven prompt composition |
+| [Turn-Based Mechanic](SPEC-GAME-MECHANIC-TURN-BASED.md) | 2.0.2 | Final | TurnBasedGame + TurnLoop helper using MatchRuntime |
+| [Simultaneous Mechanic](SPEC-GAME-MECHANIC-SIMULTANEOUS.md) | 0.1.0 | Final / Implemented | Isolated decision collection and one joint resolution through public phase composition |
+| [MatchRuntime](SPEC-MATCH-RUNTIME.md) | 1.2.0 | Final | Per-match infrastructure context (`runtime`) |
+| [Pricing](SPEC-PRICING.md) | 2.1.0 | Final | Structured dated estimates, explicit quantities, subtotals and unknown cost |
+| [LLM](SPEC-LLM.md) | 1.9.0 | Final | LLM provider integration, SDK-call audit and cost uncertainty |
+| [Provider Call Custody](SPEC-PROVIDER-CALL-CUSTODY.md) | 0.1.1 | Final | Volatile or durable provider-call custody before downstream interpretation |
+| [Checkpoint](SPEC-CHECKPOINT.md) | 0.1.0 | Final | Safe single-Match restoration with immutable prior Records and provider-call custody |
 | [Parallel](SPEC-PARALLEL.md) | 1.1.0 | Final | Worker-based concurrent match execution |
-| [Monitor](SPEC-MONITOR.md) | 1.0.0 | Final | Console-level observation and progress reporting |
+| [Monitor](SPEC-MONITOR.md) | 1.1.0 | Final | Console-level observation and progress reporting |
 
 ### 4.3 Viewer Surface
 
 | Component | Version | Status | Description |
 |-----------|---------|--------|-------------|
-| [Match Surface Projection](SPEC-MATCH-SURFACE-PROJECTION.md) | 0.4.0 | Final | Factual projection including turn context and provider-call provenance |
+| [Match Surface Projection](SPEC-MATCH-SURFACE-PROJECTION.md) | 0.7.0 | Final | Factual projection including turn context and provider-call provenance |
+| [Debug Viewer](SPEC-DEBUG-VIEWER.md) | 0.7.0 | Approved / Implemented | Local inspection of Game rules, configurations, events and exact evidence |
+| [Record Migration](SPEC-RECORD-MIGRATION.md) | 1.1.0 | Final | Copied migration with source provenance |
 | [Viewer](SPEC-VIEWER.md) | 0.6.0 | Legacy / Frozen | Offline browser replay viewer for Recorder v1.3 artifacts; not kept compatible with Recorder v2.0 |
 
 ### 4.4 Research Contracts
@@ -244,12 +273,26 @@ All component specifications follow the lean spec format with numbered invariant
 |-----------|---------|--------|-------------|
 | [Research Constitution](SPEC-RESEARCH.md) | 0.1.0 | Final | Execution-truth and Research-traceability boundaries |
 | [Study](SPEC-STUDY.md) | 0.2.0 | Final / Implemented | Question, phases, Cells, semantic Conditions, and exact Assembly binding |
+| [Execution Continuation](SPEC-EXECUTION-CONTINUATION.md) | 0.1.0 | Final | Durable dispatch history, interrupted Study recovery, and continuation of never-attempted runs |
 | [Study Package](SPEC-STUDY-PACKAGE.md) | 0.2.0 | Final / Implemented | Portable source plus immutable execution and derivation outputs |
-| [Study CLI](SPEC-STUDY-CLI.md) | 0.3.0 | Final / Implemented | Explicit inspect, validate, run, analyze, and report authority |
+| [Study CLI](SPEC-STUDY-CLI.md) | 0.3.1 | Final / Implemented | Explicit inspect, validate, run, analyze, and report authority |
 | [Game Research Profile](SPEC-GAME-RESEARCH-PROFILE.md) | 0.1.0 | Final / Implemented | Game affordances, Research Opportunities, operationalizations, and explicit boundaries |
-| [Measure](SPEC-MEASURE.md) | 0.1.0 | Final / Implemented | Deterministic transformation of an identified Record corpus |
-| [Evidence](SPEC-EVIDENCE.md) | 0.1.0 | Final / Implemented | Traceable binding of corpus, Measure, scope, assumptions, and derived values |
+| [Measure](SPEC-MEASURE.md) | 0.2.0 | Final / Implemented | Deterministic transformation with explicit observation eligibility |
+| [Evidence](SPEC-EVIDENCE.md) | 0.2.0 | Final / Implemented | Traceable binding of corpus, Measure, scope, assumptions, and derived values |
+| [Observed Failures](SPEC-EVIDENCE-OBSERVED-FAILURES.md) | 0.1.0 | Final | Exact observation completeness and explicit Measure eligibility for recorded failures |
 | [Finding](SPEC-FINDING.md) | 0.1.0 | Final / Implemented | Authored interpretation with granular Evidence-result citations |
+
+
+### 4.5 Game composition and distribution
+
+| Component | Version | Status | Description |
+|-----------|---------|--------|-------------|
+| [BattleGame](SPEC-GAME-BATTLE.md) | 2.0.0 | Final | Targeted combat with fixed or seeded damage |
+| [Teams](SPEC-TEAMS.md) | 1.0.1 | Final | Game-owned static teams and group-scoped outcomes |
+| [Runtime](SPEC-RUNTIME.md) | 1.2.0 | Active | Pinned interpreter/dependencies and native archives |
+| [Local Setup](SPEC-LOCAL-SETUP.md) | 0.4.1 | Final | Native bootstrap, reuse and atomic activation |
+| [Documentation](SPEC-DOCS.md) | 0.1.1 | Final | Versioned offline specs, examples and migration guides |
+| [Local Safety](SPEC-LOCAL-SAFETY.md) | 0.3.0 | Final | Explicit local execution and credential boundaries |
 
 ---
 

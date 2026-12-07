@@ -1,8 +1,8 @@
 # SPEC-AGENTDECK: AgentDeck Facade Contract
 
 > Status: Final
-> Version: 0.4.0
-> Last Updated: 2026-09-03
+> Version: 0.5.1
+> Last Updated: 2026-12-06
 > Implementation: In Progress
 > Audience: Researchers, framework contributors
 
@@ -13,7 +13,7 @@
 
 ## 2. Scope & Philosophy Alignment
 - Aligns with `SPEC.md` §1.2 by enabling experiments in a handful of lines while scaling to advanced runs.
-- Upholds `AGENTS.md` §2.1 separation of concerns: AgentDeck configures and delegates; Console executes.
+- Upholds `SPEC.md` §3.2 separation of concerns: AgentDeck configures and delegates; Console executes.
 - Reinforces reproducibility focus from `SPEC.md` §2.4 through deterministic seed derivation and replay parity.
 - Non-goals: Match orchestration internals (`SPEC-CONSOLE`), recorder persistence rules (`SPEC-RECORDER`), or spectator behavior beyond attachment semantics.
 
@@ -27,6 +27,25 @@
 - **Error Surfacing**: Translate validation failures into documented exceptions and enrich console-raised errors with researcher-relevant context.
 
 ## 4. Data Structures
+
+Preparation and Session identity: [SPEC-PREPARATION-CONFIGURATION](SPEC-PREPARATION-CONFIGURATION.md)
+PC12–PC22 extends Session lifetime to preparation. `SessionContext.reserve(run_dir)`
+creates durable identity/directories before configuration loading. The facade
+accepts `session=SessionContext` and adopts it once; ordinary `session=AgentDeckConfig`
+still creates a fresh Session. `session.json` records creation, `activation.json`
+records facade adoption and policy before Console resolution, and `closure.json`
+records observed context exit. Creation alone does not imply a Match or active
+Console. A missing closure is not proof of success or permission to rerun.
+New contexts expose `record_path`: `records/<session_id>.json` consolidates the
+cycle's timestamps, source references, exact activation and begun Batch IDs.
+It is updated atomically while open and finalized on observed closure. Immutable
+lifecycle markers remain its source facts; an interrupted update can leave an
+older projection. Neither an open Record nor absence of closure certifies liveness.
+The identity and Record preserve `producer.agentdeck`: package version and verified
+Core checkout observations and associated installer-declared VCS commit at creation,
+with diagnostic reasons for unavailable, changed or inconsistent observations.
+The caller/Game repository is not Core identity; remote retrievability is not inferred.
+
 ### SessionConfig
 
 ```python
@@ -58,7 +77,7 @@ class ConclusionPolicy:
 **Guarantees**: `run_dir` is the console template for per-session directories. Console MUST create a run root at `{run_dir}/{session_id}/` and provision `logs/` + `records/` subdirectories within it. Custom recording/logging paths come from injecting alternative Recorder implementations. Session seeds are supplied through `session=AgentDeckConfig(...)` and may be overridden per batch via `play(..., seed=...)`. `conclusion` controls whether and which players participate in the conclusion phase (SPEC-CONSOLE).
 
 **Logging Defaults**:
-- `log_level`: Controls stdout/console output. Defaults to `LogLevel.INFO` (match summaries, turn progress).
+- `log_level`: Controls AgentDeck console logging on stderr. Defaults to `LogLevel.INFO` (match summaries, turn progress).
   - `LogLevel.INFO`: Show match/turn summaries on console
   - `LogLevel.DEBUG`: Show detailed output including API calls
   - `None`: Quiet mode - no console output (useful for batch experiments)
@@ -69,7 +88,14 @@ class ConclusionPolicy:
   - `[LogLevel.INFO, LogLevel.DEBUG]`: Explicit both (same as default)
   - `[]`: No file logging
 
-**Console and file logging are independent**: You can have quiet stdout (`log_level=None`) while still creating debug files (`log_file_levels=None` creates both info.log and debug.log by default). Files MUST live under `{run_dir}/{session_id}/logs/`.
+**Console and file logging are independent**: You can silence AgentDeck console logs (`log_level=None`) while still creating debug files (`log_file_levels=None` creates both info.log and debug.log by default). Records and caller-written stdout remain independent of console logging. Files MUST live under `{run_dir}/{session_id}/logs/`.
+
+Logging configuration uses `LogLevel` enum values, not strings or Python logging
+integers. Invalid `log_level` values or `log_file_levels` lists containing other
+values are rejected when constructing `AgentDeckConfig`, with a
+`ConfigurationError` naming the offending field and supported values. The shared
+preparation validation checks the same contract (SPEC-PREPARATION-CONFIGURATION
+PC05/PC07). `None` remains valid for each field with the distinct meanings above.
 
 ### SessionState
 
@@ -138,6 +164,16 @@ class MatchResults:
     - MUST validate inputs (game instance, non-empty unique player names, `matches ≥ 1`, integer seed when provided).
     - MUST delegate to `console.run(game, players, matches=matches, seed=seed, spectators=...)`, which emits `BATCH_START`/`BATCH_END` and executes exactly `matches` games with deterministic seeds and player ordering when available.
     - MUST return `MatchResults` wrapping the list of `MatchResult` objects supplied by the console, including seeds and player_order metadata recorded for each match.
+- `run_checkpointed(game, players, *, checkpoint, resume=False, seed=None) -> MatchResult`
+  - Executes one supported Match using the durable boundary contract in
+    [SPEC-CHECKPOINT](SPEC-CHECKPOINT.md).
+  - MUST delegate execution and restoration to `Console.run_checkpointed`.
+    The facade MUST NOT implement a second execution or recovery mechanism.
+  - `seed=None` on a fresh start uses the session seed; on resume it accepts the
+    saved seed. An explicit incompatible seed MUST be rejected before dispatch.
+  - Returns one `MatchResult`, preserving its Match identity and recovery
+    provenance. Validation and recovery errors propagate unchanged.
+  - Existing `play()` remains unchanged; checkpointing is explicitly selected.
 - `replay(match=None, *, path=None, spectators=None, speed=1.0) -> None`
   - `match`: A `MatchResult` or dict (mutually exclusive with `path`).
   - `path`: File path to a single recorded match JSON (mutually exclusive with `match`).
@@ -258,11 +294,11 @@ deck.replay(path=match_files[-1], speed=1.5)  # Replay a single recorded match
 # Logging configurations
 from agentdeck import AgentDeck, AgentDeckConfig, LogLevel
 
-# Default: INFO on stdout, both info.log and debug.log created
+# Default: INFO on stderr, both info.log and debug.log created
 config = AgentDeckConfig()  # log_level=LogLevel.INFO, log_file_levels=None
 deck = AgentDeck(session=config)
 
-# Quiet stdout, but still create debug files (useful for batch experiments)
+# Quiet console, but still create debug files (useful for batch experiments)
 config = AgentDeckConfig(log_level=None)  # Creates info.log + debug.log by default
 deck = AgentDeck(session=config)
 
@@ -270,7 +306,7 @@ deck = AgentDeck(session=config)
 config = AgentDeckConfig(log_level=LogLevel.DEBUG)
 deck = AgentDeck(session=config)
 
-# Quiet stdout, only debug.log file (no info.log)
+# Quiet console, only debug.log file (no info.log)
 config = AgentDeckConfig(log_level=None, log_file_levels=[LogLevel.DEBUG])
 deck = AgentDeck(session=config)
 
@@ -307,6 +343,6 @@ deck = AgentDeck(session=config)
 
 ## 13. References
 - `SPEC.md` §1.1, §1.2, §2.4
-- `AGENTS.md` §2.1–§2.3
+- `SPEC.md` §3.1–§3.3
 - `SPEC-OBSERVABILITY.md`
 - Implementation references: `src/agentdeck/core/agentdeck.py`, `src/agentdeck/core/session.py`, `src/agentdeck/core/types.py`

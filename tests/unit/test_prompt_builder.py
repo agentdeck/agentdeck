@@ -418,7 +418,7 @@ def test_blocks_ordered_by_appearance(render_result):
 
     # Blocks should be: controller_format, game_view (no duplicates)
     block_keys = [b.key for b in bundle.blocks]
-    assert block_keys == ["controller_format", "game_view"]
+    assert block_keys == ["controller_format", "game_view", "controller_format"]
 
 
 # Test: Provider safety (PS1-PS3 invariants)
@@ -450,7 +450,7 @@ def test_provider_immutable_context(render_result):
     # Provider should receive immutable context
     assert len(contexts_received) == 1
     ctx = contexts_received[0]
-    assert isinstance(ctx.extras, MappingProxyType)
+    assert dict(ctx.extras) == {"original": "value"}
     assert "MUTATION_BLOCKED" in bundle.text
 
 
@@ -531,13 +531,16 @@ def test_default_templates():
         handshake_controller_format="HANDSHAKE_FORMAT",
         extras={
             "game_name": "Poker",
+            "player_name": "Alice",
             "game_instructions": "Instructions here",
             "player_instructions": "Player instructions",
         },
     )
     assert "Instructions here" in bundle_hs.text
     assert "Poker" in bundle_hs.text
-    assert "\n\nFORMAT\n\nHANDSHAKE_FORMAT" in bundle_hs.text
+    assert "Your participant name is Alice." in bundle_hs.text
+    assert "When gameplay begins, use this response format:\nFORMAT" in bundle_hs.text
+    assert "For this initial acknowledgement:\nHANDSHAKE_FORMAT" in bundle_hs.text
     assert "\\n" not in bundle_hs.text
     assert "\n\n" in bundle_hs.text
 

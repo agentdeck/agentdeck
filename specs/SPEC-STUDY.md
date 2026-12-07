@@ -2,7 +2,7 @@
 
 > Status: Final
 > Version: 0.2.0
-> Last Updated: 2026-08-28
+> Last Updated: 2026-11-17
 > Implementation: ✅ Implemented — load, prepare, selection, execution, and receipts
 > Review State: approved
 > Audience: Study authors, AgentDeck users, Research-layer implementers
@@ -151,6 +151,12 @@ it MUST NOT contain a configuration path, executable value, or override.
 - `StudyExecutionError(RuntimeError)`: public `receipt_path: Path | None` for a
   failed or partial execution.
 
+An incomplete StudyExecution MAY contain an ordered prefix of its selected
+ExecutionGroups, including no attempted group. Loading MUST reject duplicate,
+reordered, skipped or foreign groups without fabricating unattempted groups.
+Only the final attempted group may be incomplete. A complete receipt MUST
+contain every selected group, and every group MUST be complete.
+
 Serialized forms MUST use relative paths. Python receipt objects MAY expose
 resolved `Path` values for caller convenience, but their portable serialization
 MUST be relative to the declared output root.
@@ -232,6 +238,13 @@ execute_prepared_study(path, prepared, selection, *, output_root) -> StudyExecut
     binding `Record -> AssemblyRun -> match slot -> effective seed`; Study adds
     `ExecutionGroup -> Phase -> Cell` semantics without reconstructing the
     binding from paths, filenames, counts, or directory layout.
+19. **ST19 — Usage coverage:** current group receipts MUST preserve the Assembly's
+    `usage.coverage` observation contract; the Study aggregate combines those
+    dimensions without promoting known subtotals to complete totals. Historical
+    receipts without coverage retain their original shape and identity. Combining
+    a legacy group with current groups leaves total coverage incomplete. A failed
+    Study scope and a closed custody ledger may differ in stream completeness
+    while agreeing on every observed call and known subtotal.
 
 ## 9. Data Flow & Interaction
 
@@ -334,6 +347,9 @@ single-Player/no-winner fixture.
 - [`SPEC-STUDY-PACKAGE`](SPEC-STUDY-PACKAGE.md)
 - [`SPEC-STUDY-CLI`](SPEC-STUDY-CLI.md)
 
-### Partial receipt loading
+## Execution continuation
 
-An incomplete StudyExecution MAY contain an ordered prefix of the selected execution_group_ids, including no attempted group. The loader MUST accept that representation without fabricating unattempted groups. It MUST reject duplicate, reordered, skipped or foreign group identifiers. A complete StudyExecution MUST contain every selected group in order and every group MUST be complete. Only the final attempted group may be incomplete.
+`SPEC-EXECUTION-CONTINUATION` governs explicit selection of never-attempted
+AssemblyRuns, durable dispatch markers, inactive-writer recovery, immutable
+continuation receipts, and local admission claims. Default execution retains
+its existing complete-selection behavior.

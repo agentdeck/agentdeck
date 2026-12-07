@@ -14,6 +14,8 @@ import argparse
 import copy
 import datetime
 import json
+import os
+import tempfile
 from pathlib import Path
 from typing import Any, Dict, Iterable, Optional, Tuple
 
@@ -38,6 +40,10 @@ INTERACTION_METADATA_KEYS = {
     "duration",
     "turn_number",
     "turn_context",
+    "provider_call",
+    "retries",
+    "retry_durations",
+    "attempt_durations",
 }
 
 
@@ -83,7 +89,7 @@ def _extract_action(data: Dict[str, Any], metadata: Dict[str, Any]) -> Dict[str,
         reasoning = raw_action.get("reasoning", data.get("reasoning"))
         raw_action_metadata = raw_action.get("metadata")
         if isinstance(raw_action_metadata, dict):
-            action_metadata.update(raw_action_metadata)
+            action_metadata.update(_metadata_without_interaction(raw_action_metadata))
     else:
         value = raw_action
         reasoning = data.get("reasoning")
@@ -98,28 +104,46 @@ def _extract_action(data: Dict[str, Any], metadata: Dict[str, Any]) -> Dict[str,
 
 def _extract_interaction(data: Dict[str, Any], metadata: Dict[str, Any]) -> Dict[str, Any]:
     prompt = data.get("prompt") if isinstance(data.get("prompt"), dict) else {}
+
+    def present(*candidates):
+        for mapping, key in candidates:
+            if key in mapping:
+                return _copy(mapping[key])
+        return None
+
     interaction = {
-        "prompt_text": prompt.get("prompt_text")
-        or metadata.get("prompt_text")
-        or metadata.get("raw_prompt"),
+        "prompt_text": present(
+            (prompt, "prompt_text"), (metadata, "prompt_text"), (metadata, "raw_prompt")
+        ),
         "prompt_blocks": _copy(
             prompt.get("prompt_blocks")
             if prompt.get("prompt_blocks") is not None
             else metadata.get("prompt_blocks", [])
         ),
-        "response_text": prompt.get("response_text")
-        or metadata.get("response_text")
-        or metadata.get("raw_response")
-        or data.get("response_text")
-        or data.get("raw_response"),
-        "usage_info": _copy(prompt.get("usage_info") or metadata.get("usage_info")),
-        "renderer_output": _copy(prompt.get("renderer_output") or metadata.get("renderer_output")),
-        "controller_format": prompt.get("controller_format") or metadata.get("controller_format"),
-        "controller_metadata": _copy(
-            prompt.get("controller_metadata") or metadata.get("controller_metadata")
+        "response_text": present(
+            (prompt, "response_text"),
+            (metadata, "response_text"),
+            (metadata, "raw_response"),
+            (data, "response_text"),
+            (data, "raw_response"),
+        ),
+        "usage_info": present((prompt, "usage_info"), (metadata, "usage_info")),
+        "renderer_output": present((prompt, "renderer_output"), (metadata, "renderer_output")),
+        "controller_format": present(
+            (prompt, "controller_format"), (metadata, "controller_format")
+        ),
+        "controller_metadata": present(
+            (prompt, "controller_metadata"), (metadata, "controller_metadata")
         ),
     }
-    for key in ("call_id", "duration"):
+    for key in (
+        "call_id",
+        "duration",
+        "provider_call",
+        "retries",
+        "retry_durations",
+        "attempt_durations",
+    ):
         if prompt.get(key) is not None:
             interaction[key] = _copy(prompt[key])
         elif metadata.get(key) is not None:
@@ -177,6 +201,8 @@ def _migrate_lifecycle_event(event: Dict[str, Any]) -> Dict[str, Any]:
         if key not in data and key in prompt:
             data[key] = _copy(prompt[key])
     data.pop("prompt", None)
+    if "turn_index" in data:
+        data.setdefault("phase_index", data.pop("turn_index"))
     migrated["context"] = _clean_context(migrated.get("context"))
     return migrated
 
@@ -201,6 +227,12 @@ def migrate_match_payload(
     *,
     source_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
+    version = payload.get("schema_version")
+    if version == "2.0":
+        assert_canonical_v2(payload, source_path or Path("<memory>"))
+        return _copy(payload)
+    if not isinstance(version, str) or not version.startswith("1."):
+        raise ValueError(f"Unsupported source schema version: {version!r}")
     migrated = _copy(payload)
     migrated["schema_version"] = "2.0"
     migrated["schema_type"] = "match"
@@ -230,7 +262,7 @@ def _event_semantics(event: Dict[str, Any]) -> Tuple[Any, ...]:
             action_value = action
             reasoning = data.get("reasoning")
         metadata = data.get("metadata") if isinstance(data.get("metadata"), dict) else {}
-        prompt = data.get("prompt") if isinstance(data.get("prompt"), dict) else {}
+        interaction = _extract_interaction(data, metadata)
         return (
             event.get("type"),
             data.get("player"),
@@ -238,16 +270,17 @@ def _event_semantics(event: Dict[str, Any]) -> Tuple[Any, ...]:
             reasoning,
             data.get("state_before"),
             data.get("state_after"),
-            prompt.get("prompt_text") or metadata.get("raw_prompt"),
-            prompt.get("response_text") or metadata.get("raw_response"),
-            prompt.get("usage_info") or metadata.get("usage_info"),
+            interaction["prompt_text"],
+            interaction["response_text"],
+            interaction["usage_info"],
         )
+    prompt = data.get("prompt") if isinstance(data.get("prompt"), dict) else {}
     return (
         event.get("type"),
         data.get("player"),
-        data.get("prompt_text"),
-        data.get("response_text"),
-        data.get("usage_info"),
+        data.get("prompt_text", prompt.get("prompt_text")),
+        data.get("response_text", prompt.get("response_text")),
+        data.get("usage_info", prompt.get("usage_info")),
     )
 
 
@@ -293,17 +326,19 @@ def assert_lossless(original: Dict[str, Any], migrated: Dict[str, Any], path: Pa
 
 
 def assert_canonical_v2(payload: Dict[str, Any], path: Path) -> None:
-    if str(payload.get("schema_version")) != "2.0":
+    if not isinstance(payload, dict) or payload.get("schema_version") != "2.0":
         raise AssertionError(f"{path}: expected schema_version 2.0")
-    for index, event in enumerate(payload.get("events") or []):
+    if not isinstance(payload.get("events"), list):
+        raise AssertionError(f"{path}: expected events list")
+    for index, event in enumerate(payload["events"]):
         if not isinstance(event, dict):
-            continue
+            raise AssertionError(f"{path}: event {index} is not an object")
         data = event.get("data")
         context = event.get("context")
         if isinstance(context, dict) and "turn_index" in context:
             raise AssertionError(f"{path}: retired context field remains in event {index}")
         if not isinstance(data, dict):
-            continue
+            raise AssertionError(f"{path}: event {index} data is not an object")
         if "prompt" in data or "turn_index" in data:
             raise AssertionError(f"{path}: retired field remains in event {index}")
         if event.get("type") == "gameplay":
@@ -321,8 +356,14 @@ def assert_canonical_v2(payload: Dict[str, Any], path: Path) -> None:
             if missing:
                 raise AssertionError(f"{path}: gameplay event {index} missing {sorted(missing)}")
             action = data.get("action")
-            if not isinstance(action, dict) or "value" not in action:
+            if not isinstance(action, dict) or not isinstance(action.get("value"), str):
                 raise AssertionError(f"{path}: gameplay event {index} has noncanonical action")
+            phase = data["phase_index"]
+            if isinstance(phase, bool) or not isinstance(phase, int) or phase < 0:
+                raise AssertionError(f"{path}: gameplay event {index} has invalid phase_index")
+            for key in ("interaction", "state_before", "state_after", "turn_context"):
+                if not isinstance(data[key], dict):
+                    raise AssertionError(f"{path}: gameplay event {index} {key} must be an object")
             action_metadata = action.get("metadata")
             if isinstance(action_metadata, dict):
                 duplicated = INTERACTION_METADATA_KEYS & set(action_metadata)
@@ -333,7 +374,7 @@ def assert_canonical_v2(payload: Dict[str, Any], path: Path) -> None:
 
 
 def iter_match_records(root: Path) -> Iterable[Path]:
-    return sorted(root.glob("agentdeck_runs/**/records/match_*.json"))
+    return sorted(root.rglob("match_*.json"))
 
 
 def _is_protected(path: Path) -> bool:
@@ -416,28 +457,46 @@ def main() -> int:
                 "Resolve by passing explicit unique paths or organising inputs into separate directories."
             )
             return 1
+        sources = {p.resolve() for p in paths}
+        for path in paths:
+            target = args.output_dir / path.name
+            aliases_source = target.resolve() in sources or (
+                target.exists()
+                and any(source.exists() and target.samefile(source) for source in paths)
+            )
+            if aliases_source or _is_protected(target):
+                print(
+                    f"ERROR: --output-dir would overwrite a source or protected artifact: {target}. Choose a separate output directory."
+                )
+                return 1
         args.output_dir.mkdir(parents=True, exist_ok=True)
 
     migrated_count = 0
     already_current = 0
+    failures = 0
 
     for path in paths:
         original = json.loads(path.read_text(encoding="utf-8"))
-        if str(original.get("schema_version")) == "2.0":
-            assert_canonical_v2(original, path)
-            already_current += 1
+        try:
+            if original.get("schema_version") == "2.0":
+                assert_canonical_v2(original, path)
+                already_current += 1
+                continue
+            migrated = migrate_match_payload(original, source_path=path)
+            assert_lossless(original, migrated, path)
+            assert_canonical_v2(migrated, path)
+        except (AssertionError, ValueError) as exc:
+            failures += 1
+            print(f"ERROR: {path}: {exc}")
             continue
-        migrated = migrate_match_payload(original, source_path=path)
-        assert_lossless(original, migrated, path)
-        assert_canonical_v2(migrated, path)
         migrated_count += 1
         serialized = json.dumps(migrated, indent=2, sort_keys=False, ensure_ascii=False) + "\n"
         if args.output_dir:
             out_path = args.output_dir / path.name
-            out_path.write_text(serialized, encoding="utf-8")
+            _atomic_write(out_path, serialized)
             print(f"  derived: {path} -> {out_path}")
         elif args.write:
-            path.write_text(serialized, encoding="utf-8")
+            _atomic_write(path, serialized)
 
     if args.output_dir:
         action = f"derived to {args.output_dir}"
@@ -446,7 +505,21 @@ def main() -> int:
     else:
         action = "validated (dry run)"
     print(f"{action}: {migrated_count} records migrated; {already_current} already v2.0")
-    return 0
+    return 1 if failures else 0
+
+
+def _atomic_write(path: Path, text: str) -> None:
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            "w", encoding="utf-8", dir=path.parent, delete=False
+        ) as handle:
+            temporary = Path(handle.name)
+            handle.write(text)
+        os.replace(temporary, path)
+    finally:
+        if temporary is not None and temporary.exists():
+            temporary.unlink()
 
 
 if __name__ == "__main__":
