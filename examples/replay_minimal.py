@@ -29,17 +29,6 @@ from pathlib import Path
 from agentdeck import MatchReporter, ReplayEngine, StatsTracker, TokenUsageTracker
 
 
-class ReplayFormatter(logging.Formatter):
-    """Escape unsupported reporter characters on redirected Windows consoles."""
-
-    def format(self, record: logging.LogRecord) -> str:
-        message = super().format(record)
-        encoding = getattr(sys.stdout, "encoding", None)
-        if not encoding:
-            return message
-        return message.encode(encoding, errors="backslashreplace").decode(encoding)
-
-
 def find_latest_recording(base_dir: Path) -> Path:
     """
     Locate the newest match recording in the runs directory.
@@ -113,7 +102,7 @@ def main() -> None:
     console_logger = logging.getLogger("replay")
     console_logger.setLevel(logging.INFO)
     handler = logging.StreamHandler(sys.stdout)
-    handler.setFormatter(ReplayFormatter("[%(asctime)s] %(message)s", datefmt="%H:%M:%S"))
+    handler.setFormatter(logging.Formatter("[%(asctime)s] %(message)s", datefmt="%H:%M:%S"))
     console_logger.addHandler(handler)
     console_logger.propagate = False
 
@@ -156,4 +145,7 @@ def main() -> None:
 
 
 if __name__ == "__main__":
+    # Redirected Windows streams may not encode player names, paths or reporter symbols.
+    if callable(getattr(sys.stdout, "reconfigure", None)):
+        sys.stdout.reconfigure(errors="backslashreplace")
     main()

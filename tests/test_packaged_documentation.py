@@ -262,6 +262,11 @@ def test_doc2_real_wheel_sdist_rebuild_and_installed_discovery(tmp_path):
         assert "Team blue: win" in team_summary and "Team red: loss" in team_summary
         assert "Win Rate: Not applicable" in team_summary
         assert "Winner: Draw" not in team_summary
+        unicode_record = replay_workspace / "match_\u7528\u6237.json"
+        shutil.copyfile(battle_record, unicode_record)
+        assert r"match_\u7528\u6237.json" in replay(
+            "--recording", str(unicode_record), encoding="cp1252"
+        )
         joint_summary = replay("--recording", example_receipt["record"])
         assert "No winner declared" in joint_summary
         assert "Resolved phases: 2" in joint_summary
