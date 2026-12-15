@@ -8,6 +8,7 @@ import uuid
 from typing import Any, Dict, List, Optional, Union
 
 from .base import Game, Player, Spectator
+from .configuration import validate_batch_numbers
 from .console import Console
 from .logging import create_logger
 from .provider_call_journal import (
@@ -67,9 +68,8 @@ class AgentDeck:
         )
         self._session.activate()
         self._closed = False
-        config = self._session.config
+        config = self._session._policy
         self.session_start_time = self.session.started_at
-        self.config = self.session.config
 
         self.session.ensure_directories()
 
@@ -105,6 +105,7 @@ class AgentDeck:
         )
 
         self._session = _SessionView(self.console.session_state, self._session)
+        self.config = self.session.config
 
         if self.logger:
             self._log_session_banner(game, spectators)
@@ -335,13 +336,7 @@ class AgentDeck:
                 f"Found duplicate{'s' if len(duplicates) > 1 else ''}: {', '.join(sorted(duplicates))}"
             )
 
-        # Validate matches count
-        if matches < 1:
-            raise ValueError(f"'matches' must be >= 1, got {matches}")
-
-        # Validate seed type if provided
-        if seed is not None and not isinstance(seed, int):
-            raise TypeError(f"'seed' must be an integer or None, got {type(seed).__name__}")
+        validate_batch_numbers(matches, seed)
 
         resolved_game, base_seed = self._prepare_batch(game, seed)
         batch_id = f"batch_{uuid.uuid4().hex[:8]}"
@@ -408,9 +403,8 @@ class AgentDeck:
         resume unless explicitly supplied; unsupported or unsafe restoration
         raises ``CheckpointError`` before another provider dispatch.
         """
-        resolved_seed = seed if resume or seed is not None else self.session.seed
         return self.console.run_checkpointed(
-            game, players, checkpoint=checkpoint, resume=resume, seed=resolved_seed
+            game, players, checkpoint=checkpoint, resume=resume, seed=seed
         )
 
     def replay(

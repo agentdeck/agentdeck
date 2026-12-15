@@ -10,7 +10,7 @@ import time
 import uuid
 from functools import wraps
 from threading import RLock
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
@@ -89,6 +89,24 @@ class AgentDeckConfig:
         if diagnostics:
             raise ConfigurationError(diagnostics)
 
+    def _snapshot(self) -> "AgentDeckConfig":
+        """Revalidate mutable declarations and detach policy, retaining live observers."""
+        return replace(
+            self,
+            conclusion=copy.copy(self.conclusion),
+            monitors=list(self.monitors) if self.monitors is not None else None,
+            log_file_levels=(
+                list(self.log_file_levels)
+                if isinstance(self.log_file_levels, list)
+                else self.log_file_levels
+            ),
+        )
+
+    def _file_levels(self) -> List[LogLevel]:
+        if self.log_file_levels is None:
+            return [LogLevel.INFO, LogLevel.DEBUG]
+        return list(self.log_file_levels)
+
 
 @dataclass
 class SessionContext:
@@ -108,6 +126,9 @@ class SessionContext:
     _record_lock: Any = field(default_factory=RLock, init=False, repr=False, compare=False)
     _record_error: Optional[Exception] = field(default=None, init=False, repr=False, compare=False)
     _producer: Optional[dict] = field(default=None, init=False, repr=False, compare=False)
+    _resolved_config: Optional[AgentDeckConfig] = field(
+        default=None, init=False, repr=False, compare=False
+    )
 
     @classmethod
     def reserve(cls, run_dir: str | Path = "agentdeck_runs") -> "SessionContext":
@@ -125,20 +146,16 @@ class SessionContext:
         {run_dir}/{session_id}/logs/
         {run_dir}/{session_id}/records/
         """
+        config = config._snapshot()
         timestamp = time.strftime("%Y%m%d_%H%M%S", time.localtime())
         random_suffix = str(uuid.uuid4())[:6]
         session_id = f"session_{timestamp}_{random_suffix}"
 
-        # Unified directory structure: all session artifacts under one root
-        session_base = os.path.join(config.run_dir, session_id)
+        # Bind host paths once, even when the caller later changes directory.
+        # The authored run_dir and portable receipt paths remain unchanged.
+        session_base = Path(config.run_dir).resolve() / session_id
         log_directory = os.path.join(session_base, "logs")
         record_directory = os.path.join(session_base, "records")
-
-        # Default file logging mirrors previous behaviour unless explicitly disabled.
-        if config.log_file_levels is None:
-            effective_levels = [LogLevel.INFO, LogLevel.DEBUG]
-        else:
-            effective_levels = list(config.log_file_levels)
 
         context = cls(
             config=config,
@@ -146,7 +163,7 @@ class SessionContext:
             started_at=time.time(),
             log_directory=log_directory,
             record_directory=record_directory,
-            log_file_levels=effective_levels,
+            log_file_levels=config._file_levels(),
         )
         context._producer = agentdeck_producer()
         context.ensure_directories()
@@ -249,21 +266,26 @@ class SessionContext:
         ).exists():
             raise ValueError(f"Session already used: {self.session_id}")
 
+    @property
+    def _policy(self) -> AgentDeckConfig:
+        return self._resolved_config or self.config
+
+    def _check_policy(self, config: AgentDeckConfig) -> None:
+        if self._configuration_bound and session_snapshot(self._policy) != session_snapshot(config):
+            raise ValueError(
+                f"Session configuration does not match prepared run: {self.session_id}"
+            )
+
     @_serialized
     def bind_configuration(self, config: AgentDeckConfig) -> None:
         """Bind an unstarted reservation to the revalidated run's configuration."""
         self.require_unused()
-        if self._configuration_bound and session_snapshot(self.config) != session_snapshot(config):
-            raise ValueError(
-                f"Session configuration does not match prepared run: {self.session_id}"
-            )
+        config = config._snapshot()
+        self._check_policy(config)
         # Paths belong to this Session; portable policy belongs to the AssemblyRun.
-        self.config = config
-        self.log_file_levels = (
-            [LogLevel.INFO, LogLevel.DEBUG]
-            if config.log_file_levels is None
-            else list(config.log_file_levels)
-        )
+        self._resolved_config = config
+        self.config = config._snapshot()
+        self.log_file_levels = config._file_levels()
         self._configuration_bound = True
 
     @_serialized
@@ -282,6 +304,13 @@ class SessionContext:
     @_serialized
     def activate(self) -> None:
         self.require_unused()
+        config = self.config._snapshot()
+        # A host may retain the reservation during prepared execution. Do not
+        # let a callback change its bound policy after the plan was verified.
+        if self._resolved_config is not None:
+            self._check_policy(config)
+        self._resolved_config = self._resolved_config or config
+        self.log_file_levels = self._resolved_config._file_levels()
         self.ensure_directories()
         value = {
             "schema_type": "session_activation",
@@ -289,7 +318,7 @@ class SessionContext:
             "session_id": self.session_id,
             "activated_at": time.time(),
             "execution_mode": "prepared" if self._prepared_activation is not None else "direct",
-            "configuration": session_snapshot(self.config),
+            "configuration": session_snapshot(self._resolved_config),
         }
         if self._prepared_activation is not None:
             value["preparation"] = dict(self._prepared_activation)
@@ -426,23 +455,23 @@ class SessionContext:
 
     @property
     def seed(self) -> Optional[int]:
-        """Expose the configured seed directly."""
-        return self.config.seed
+        """Use the Console seed for Recorder metadata, including a Console override."""
+        return self._policy.seed
 
     @property
     def max_turns(self) -> int:
         """Expose the configured max turns."""
-        return self.config.max_turns
+        return self._policy.max_turns
 
     @property
     def log_level(self) -> Optional[LogLevel]:
         """Expose the configured console log level."""
-        return self.config.log_level
+        return self._policy.log_level
 
     @property
     def log_format(self) -> str:
         """Expose the configured log format."""
-        return self.config.log_format
+        return self._policy.log_format
 
     def ensure_directories(self) -> None:
         """Create log and recording directories if they do not exist."""
@@ -474,7 +503,7 @@ class SessionContext:
         """Provide a lightweight metadata snapshot for recordings/logs."""
         return {
             "session_id": self.session_id,
-            "seed": self.config.seed,
+            "seed": self.seed,
             "started_at": self.started_at,
         }
 
@@ -490,15 +519,7 @@ class _SessionView:
         if name.startswith("_"):
             raise AttributeError(name)
         if name == "config":
-            # Configuration remains user-authored. Inspection returns a shallow
-            # snapshot without cloning executable monitor/logger resources.
-            config = copy.copy(self._context.config)
-            config.conclusion = copy.copy(config.conclusion)
-            if config.monitors is not None:
-                config.monitors = list(config.monitors)
-            if config.log_file_levels is not None:
-                config.log_file_levels = list(config.log_file_levels)
-            return config
+            return self._context._policy._snapshot()
         if hasattr(self._state, name):
             value = getattr(self._state, name)
         else:

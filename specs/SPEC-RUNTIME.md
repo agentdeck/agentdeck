@@ -26,7 +26,7 @@ The runtime contains no execution service, MCP server, model weights, API keys
 or prior user artifacts. Provider calls require the host's execution/cost authorization. Authenticated transports also require the caller's provider access. The Ollama Player supports a credential-free loopback daemon provisioned separately by the caller. Downloading public binaries is not an
 inference service.
 
-The 0.5 target set is `linux-x86_64-glibc`, `windows-x86_64` and `macos-arm64`.
+The build targets are `linux-x86_64-glibc`, `windows-x86_64` and `macos-arm64`.
 The Intel macOS portable target is retired because the bundled cryptography
 provider dependency no longer supports that architecture. Source installations
 remain separate and must resolve supported dependencies for their host. A built archive MUST NOT imply native support validation:

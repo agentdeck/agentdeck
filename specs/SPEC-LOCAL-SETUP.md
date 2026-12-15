@@ -156,7 +156,7 @@ Map LS13 to version and pin checks. Packaged-documentation checks belong to
 Developer verification with a local release candidate:
 
 ```sh
-sh packaging/bootstrap/setup.sh --version 0.5.0 --archive /tmp/runtime.tar.gz \
+sh packaging/bootstrap/setup.sh --version 0.6.0 --archive /tmp/runtime.tar.gz \
   --pins /tmp/reviewed-pins.tsv --data-dir '/tmp/AgentDeck demo'
 ```
 

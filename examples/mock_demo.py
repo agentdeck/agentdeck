@@ -80,7 +80,9 @@ def main() -> None:
         print("=" * 60)
         for i, result in enumerate(results, start=1):
             turns = result.metadata.get("turns", "?")
-            print(f"Match {i}: {result.winner or 'Draw'} wins in {turns} turns (seed={result.seed})")
+            print(
+                f"Match {i}: {result.winner or 'Draw'} wins in {turns} turns (seed={result.seed})"
+            )
 
         stats_summary = stats.get_stats()
         print("\nMatch Statistics:")
@@ -101,7 +103,7 @@ def main() -> None:
             print(f"  Latest match file: {latest_recordings[-1]}")
         print("\nOpen a recording JSON to see prompt/response payloads.")
 
-    print("\n✓ Done. No API calls were made.")
+    print("\nDone. No API calls were made.")
 
 
 if __name__ == "__main__":

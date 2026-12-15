@@ -72,7 +72,7 @@ Before publishing, compare against the package that users can actually install:
 
 ```bash
 PREVIOUS=0.4.0
-CANDIDATE=0.5.0
+CANDIDATE=0.6.0
 WORKDIR=/tmp/agentdeck-release-diff
 export PREVIOUS CANDIDATE WORKDIR
 

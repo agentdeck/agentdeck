@@ -26,6 +26,7 @@ GUIDE_NAMES = (
     "docs/research-arc.md",
     "docs/local-first.md",
     "docs/releases/0.5.0.md",
+    "docs/releases/0.6.0.md",
     "docs/e2e-hardening-migration.md",
     "docs/checkpoint-and-continuation.md",
     "docs/preparation-and-configuration.md",

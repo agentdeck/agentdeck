@@ -1,9 +1,9 @@
 # SPEC-AGENTDECK: AgentDeck Facade Contract
 
 > Status: Final
-> Version: 0.5.1
-> Last Updated: 2026-12-06
-> Implementation: In Progress
+> Version: 0.5.2
+> Last Updated: 2026-12-15
+> Implementation: AgentDeck facade and Session configuration
 > Audience: Researchers, framework contributors
 
 ## 1. Purpose
@@ -46,11 +46,17 @@ Core checkout observations and associated installer-declared VCS commit at creat
 with diagnostic reasons for unavailable, changed or inconsistent observations.
 The caller/Game repository is not Core identity; remote retrievability is not inferred.
 
-### SessionConfig
+### AgentDeckConfig
+
+`SessionConfig` remains an alias. The Session owns its policy once bound
+(SPEC-PREPARATION-CONFIGURATION PC07–PC10, PC14–PC15). Editing caller inputs
+or inspection copies cannot change an active Session's execution or the
+policy reported in its Records. Generated seeds belong to that Session and
+leave the original configuration reusable.
 
 ```python
 @dataclass
-class SessionConfig:
+class AgentDeckConfig:
     seed: Optional[int] = None
     run_dir: str = "agentdeck_runs"
     provider_call_custody: str = "volatile"
@@ -59,11 +65,13 @@ class SessionConfig:
     log_file_levels: Optional[List[LogLevel]] = None
     log_format: str = "simple"
     concurrency: int = 1
+    unavailable_match_policy: str = "continue"
     monitors: Optional[List[Monitor]] = None
     pairing_policy: str = "none"
     first_player_policy: str = "random"
     fixed_first_player_index: int = 0
     conclusion: ConclusionPolicy = field(default_factory=ConclusionPolicy)
+    interaction_protocol: Optional[str] = None
 
 @dataclass
 class ConclusionPolicy:
@@ -102,14 +110,14 @@ PC05/PC07). `None` remains valid for each field with the distinct meanings above
 ```python
 @dataclass
 class SessionState:
-    config: SessionConfig
+    config: AgentDeckConfig
     session_id: str
     seed: int
     started_at: float
-    finished_at: Optional[float] = None
     log_directory: str
     record_directory: str
     log_file_levels: List[LogLevel]
+    finished_at: Optional[float] = None
 ```
 
 **Guarantees**: Produced by the console from the provided configuration and session-wide seed. If the researcher omits a seed, the console MUST generate one and record it for reproducibility. The console MUST ensure `{run_dir}/{session_id}/`, `{run_dir}/{session_id}/logs/`, and `{run_dir}/{session_id}/records/` exist before creating the state. The state MUST expose read-only values (including `finished_at`) so the facade can surface session metadata via `deck.session`.
@@ -133,7 +141,7 @@ class MatchResults:
     def single(self) -> MatchResult: ...
 
     @property
-    def win_rates(self) -> Dict[str, float]: ...
+    def win_rates(self) -> Dict[str, Optional[float]]: ...
 
     @property
     def summary(self) -> str: ...
@@ -142,11 +150,12 @@ class MatchResults:
 **Guarantees**: `MatchResult` MUST capture per-match seed, events, and metadata. `MatchResults` MUST retain all matches and expose helper accessors (`single`, `win_rates`, `summary`) for downstream analysis.
 
 ## 5. Public API
-- `AgentDeck(game=None, spectators=None, recorder=None, session=None, provider_call_journal=None)`
+- `AgentDeck(game=None, spectators=None, recorder=None, session=None, runtime_monitors=None, provider_call_journal=None)`
   - `game`: Optional default game used when `play()` omits `game`.
   - `spectators`: Session-wide spectators for every execution.
   - `recorder`: Recorder instance (console default when `None`).
-  - `session`: `AgentDeckConfig` for seeding/logging/limits (set seed here, not on the facade).
+  - `session`: `AgentDeckConfig` for seeding, logging and limits or an unused `SessionContext`.
+  - `runtime_monitors`: Additive host observers outside the authored configuration.
   - `provider_call_journal`: Optional execution-host implementation matching
     `session.provider_call_custody`; when omitted, the facade selects the built-in
     memory or filesystem implementation for the declared mode.
@@ -217,7 +226,7 @@ class MatchResults:
 ### 6.3 Batch Execution (B)
 8. **B1**: MUST reject empty player lists, duplicate player names, or non-positive `matches`.
 9. **B2**: MUST reject non-integer seeds with a `TypeError`.
-10. **B3**: MUST delegate batch execution to `console.run`, which emits `BATCH_START`/`BATCH_END`, derives per-match seeds as `base_seed + match_index` when a base seed exists, and randomizes player order per match (Console shuffles by default, game may override).
+10. **B3**: MUST delegate batch execution to `console.run`, which emits `BATCH_START`/`BATCH_END` and applies [Console](SPEC-CONSOLE.md) ordering and seed rules. Under R2 the default seed is `base_seed + match_index`. With `paired_side_swap`, both Matches in an AB/BA pair use `base_seed + pair_index`.
 11. **B4**: MUST return `MatchResults` populated with the seeds, player ordering metadata (`player_order`, `player_order_source`, `first_player`), and other metadata recorded by the console for each match.
 12. **B5**: MUST return `MatchResults` containing exactly the number of `MatchResult` entries yielded by the console (which equals the requested `matches` when execution succeeds).
 
@@ -244,8 +253,9 @@ class MatchResults:
 |-----------|-----------|-----------|--------------------------|
 | Empty players list | `ValueError` | Enforces B1 | States players cannot be empty |
 | Duplicate player names | `ValueError` | Enforces B1 | Lists offending names |
-| `matches < 1` | `ValueError` | Enforces B1 | Includes provided value |
-| Non-integer seed | `TypeError` | Enforces B2 | States seed must be integer or None |
+| Invalid Session policy | `ConfigurationError` | PC05/PC07 | Identifies invalid fields before dispatch |
+| Non-integer or non-positive `matches` | `ValueError` | Enforces B1 | Includes provided value |
+| Non-integer `play` seed | `TypeError` | Enforces B2 | States seed must be integer or None |
 | Invalid replay source | `TypeError`/`ValueError` | Enforces R1 | Describes expected match/path types |
 | Match execution failure | `RuntimeError` | Ensures enriched debugging | Includes game, players, seed, and match index |
 
@@ -287,32 +297,17 @@ with AgentDeck(session=config) as deck:
     match_files = sorted(recording_dir.glob("match_*.json"))
     print(f"Ran {deck.total_matches} matches")
 
-deck = AgentDeck()
-deck.replay(path=match_files[-1], speed=1.5)  # Replay a single recorded match
+with AgentDeck() as deck:
+    deck.replay(path=match_files[-1], speed=1.5)
 ```
 ```python
 # Logging configurations
 from agentdeck import AgentDeck, AgentDeckConfig, LogLevel
 
-# Default: INFO on stderr, both info.log and debug.log created
-config = AgentDeckConfig()  # log_level=LogLevel.INFO, log_file_levels=None
-deck = AgentDeck(session=config)
-
-# Quiet console, but still create debug files (useful for batch experiments)
-config = AgentDeckConfig(log_level=None)  # Creates info.log + debug.log by default
-deck = AgentDeck(session=config)
-
-# Verbose console output with API call details
-config = AgentDeckConfig(log_level=LogLevel.DEBUG)
-deck = AgentDeck(session=config)
-
-# Quiet console, only debug.log file (no info.log)
+# Quiet framework logger on stderr, with only the debug file enabled.
 config = AgentDeckConfig(log_level=None, log_file_levels=[LogLevel.DEBUG])
-deck = AgentDeck(session=config)
-
-# Totally silent (no console, no files) - not recommended
-config = AgentDeckConfig(log_level=None, log_file_levels=[])
-deck = AgentDeck(session=config)
+with AgentDeck(session=config) as deck:
+    print(deck.session.log_directory)
 ```
 
 ## 10. Testing Strategy

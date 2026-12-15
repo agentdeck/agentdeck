@@ -1,9 +1,9 @@
 # AgentDeck Examples
 
-These examples target AgentDeck 0.5.0 and teach its public execution contracts.
-Install the matching library or source checkout before running them. The
-[repository README](../README.md#-quick-start) explains version selection and
-optional SDK extras.
+These examples target AgentDeck 0.6.0 and teach its public execution contracts.
+Install the [tagged source](../README.md#-quick-start) before running them.
+The command `agentdeck doctor --json` reports the installed version. A plain
+PyPI install may select a different release.
 
 The Agentic Edge is the sole maintained Study reference. The examples below are
 technical exercises in Game authoring, composition, recording and replay; they
@@ -11,12 +11,25 @@ are not additional reference Studies.
 
 ## Start without a provider
 
-Run these from the repository root. They need no provider SDK, API key or model
-inference. AgentDeck's ordinary library dependencies are still required.
+The following examples use ordinary library dependencies and work without
+provider SDKs, credentials or model inference. If you installed the library
+outside a checkout, export the bundled examples to a new directory first.
+
+```sh
+agentdeck docs export ./agentdeck-reference
+cd ./agentdeck-reference
+python examples/mock_demo.py
+python examples/first_game_walkthrough.py
+```
+
+If you already have the repository, run the Python commands from its root.
+Use `agentdeck docs list --kind examples` to inspect your installation. Human
+play and the spectator example in this table require a source checkout.
 
 | Example | What it demonstrates |
 | --- | --- |
 | [mock_demo.py](mock_demo.py) | A complete Match, canonical Records, file logs and spectator output. |
+| [local_first_demo.py](local_first_demo.py) | Create a Game and a Study in a new workspace, then derive Evidence offline. |
 | [first_game_walkthrough.py](first_game_walkthrough.py) | A small custom turn-based Game and replay. |
 | [human_fixed_damage.py](human_fixed_damage.py), [human_hangman.py](human_hangman.py) | Synchronous terminal input through the same Controller/Record path. |
 | [simultaneous_choices.py](simultaneous_choices.py) | Private choices, joint resolution and standalone Debug export. |
@@ -25,28 +38,18 @@ inference. AgentDeck's ordinary library dependencies are still required.
 | [replay_minimal.py](replay_minimal.py) | Replaying an existing Record without invoking a provider. |
 | [spectator_example.py](spectator_example.py) | Progress and statistics from ten mock Matches; no provider requests. |
 
-```bash
-python examples/mock_demo.py
-python examples/first_game_walkthrough.py
+Run these from either the exported directory or the repository root.
+
+```sh
 python examples/simultaneous_choices.py --players 3 --rounds 2
 python examples/battle_teams.py --teams --output agentdeck_runs/teams-demo
 python examples/checkpoint_match.py --checkpoint agentdeck_runs/checkpoint-demo.json
-python examples/replay_minimal.py --recording path/to/match_record.json --speed 0
+python examples/local_first_demo.py --workspace ./my-study
 ```
 
-Working outside a checkout? Export the examples from the installed library:
-
-```bash
-agentdeck docs export ./agentdeck-reference
-cd ./agentdeck-reference
-python examples/mock_demo.py
-python examples/first_game_walkthrough.py
-```
-
-Choose a directory that does not yet exist. Export provides the indexed examples
-only, not the full source tree. To see what is included, use
-`agentdeck docs list --kind examples`. With a portable runtime, use its
-`agentdeck python` launcher in place of `python`.
+Run `python examples/replay_minimal.py --speed 0` to replay the newest Match
+under `./agentdeck_runs`. To select one, add `--recording PATH_TO_MATCH.json`
+with the actual path printed by the mock demo.
 
 Use a new output directory for the teams example. Add `--variable-damage` to
 change its damage rule. `--ollama` explicitly replaces its mock Players with
@@ -96,8 +99,9 @@ progress. Explicit progress spectators, custom observers and caller `print()`
 statements control their own output.
 
 Use `LogLevel.INFO`, `LogLevel.DEBUG` or `None`, not strings such as `"warning"`,
-`"info"` or `"debug"`. Setting `log_file_levels=[]` separately disables file logs;
-it is unnecessary for quiet console operation. Failures still propagate.
+`"info"` or `"debug"`. Setting `log_file_levels=[]` separately disables file logs.
+Failures still propagate. A Session keeps the execution policy it activated.
+To change that policy, supply the revised configuration to a new Session.
 
 ## Prepare before provider execution
 
@@ -119,7 +123,7 @@ Preparation is static validation, not a sandbox or permission to spend. Use
 preparation evidence before execution. See
 [preparation and configuration](../docs/preparation-and-configuration.md).
 
-[interaction specification](../specs/SPEC-INTERACTION.md) describes
+The [interaction specification](../specs/SPEC-INTERACTION.md) describes
 `interaction_protocol="contract-v1"`, dynamic `ChoiceGame` choices, response
 compliance and synthetic preflight coverage. The
 [TypeSafe guide](../docs/typesafe.md) covers `TypeSafePlayer` with static
@@ -128,8 +132,9 @@ attack targets or dynamic contract-v1 choices.
 
 ## Select a provider explicitly
 
-Install only the required 0.5.0 extra: `openai`, `anthropic`, `google`, `ollama` or
-`typesafe`; `providers` includes them all. Hosted calls use your account and
+Choose the [provider extra](../README.md#source-installation-and-optional-providers)
+for your tagged installation. The choices are `openai`, `anthropic`, `google`,
+`ollama` and `typesafe`. The `providers` extra includes them all. Hosted calls use your account and
 billing. Ollama requires a separately provisioned local daemon and text model.
 Choose an explicit model supported by your provider account/daemon.
 
@@ -171,7 +176,7 @@ Vertex ADC and project/location configuration, or
 `TYPESAFE_API_KEY`; Ollama requires no key. See [`.env.example`](../.env.example).
 AgentDeck does not automatically load `.env` files.
 
-Provider-backed scripts include:
+These hosted examples require the repository checkout.
 
 - [minimal_experiment.py](minimal_experiment.py): one hosted Match to inspect
   credentials, Records and replay before scaling up.

@@ -1,12 +1,16 @@
-# AgentDeck portable distribution
+# Building the AgentDeck portable distribution
+
+AgentDeck 0.6.0 is available as a [source release](../README.md). The steps
+below describe how maintainers build and verify portable candidates. This
+release does not include downloadable interpreter archives or bootstrap pins.
 
 The portable distribution combines CPython 3.11.18, canonical documentation,
-technical examples and locked provider SDKs. Its version is 0.5.0. Archives are
+technical examples and locked provider SDKs. Its version follows the library. Archives are
 assembled from the exact library wheel and include a dependency SBOM, licenses
 and source hashes. A version number or planned release URL is not evidence that
 an archive has been published.
 
-Supported portable targets are Linux x86-64 with glibc 2.28+, Windows x64 and
+Portable build targets are Linux x86-64 with glibc 2.28+, Windows x64 and
 macOS arm64. Intel macOS portable archives are retired: the current cryptography
 dependency no longer supports that architecture. Source installation remains
 separate and needs Python 3.11+ and dependencies supported by the host.
@@ -65,7 +69,7 @@ metadata. Building an archive does not change
 running acceptance against a new portable archive, prepare that archive with
 its explicit `--version` (POSIX) or `-Version` (PowerShell), matching pins and
 `--archive`/`-Archive`; then supply its installed launcher to the acceptance
-command. The default bootstrap version is `0.5.0`; pins must be generated from the
+command. The default bootstrap version is `0.6.0`. Generate pins from the
 actual validated archives before distribution. A wheel/sdist check alone does not validate a newly
 built portable archive.
 

@@ -39,6 +39,7 @@ def test_doc1_source_parity_and_search():
         "docs/research-arc.md",
         "docs/local-first.md",
         "docs/releases/0.5.0.md",
+        f"docs/releases/{__version__}.md",
         "docs/e2e-hardening-migration.md",
         "docs/checkpoint-and-continuation.md",
         "docs/preparation-and-configuration.md",

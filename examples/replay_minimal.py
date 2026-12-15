@@ -15,7 +15,7 @@ The replay uses spectators to demonstrate full lifecycle observation:
     - StatsTracker (rebuilds match statistics)
 
 This demonstrates that spectators observe the replayed match in the exact same
-order as during live execution (SPEC-REPLAY v1.0.0, R1 parity guarantee).
+order as during live execution (SPEC-REPLAY EP1 and TO1).
 """
 
 from __future__ import annotations
@@ -25,10 +25,19 @@ import json
 import logging
 import sys
 from pathlib import Path
-from typing import Optional
 
-from agentdeck import MatchReporter, StatsTracker, TokenUsageTracker
-from agentdeck.core.replay import ReplayEngine
+from agentdeck import MatchReporter, ReplayEngine, StatsTracker, TokenUsageTracker
+
+
+class ReplayFormatter(logging.Formatter):
+    """Escape unsupported reporter characters on redirected Windows consoles."""
+
+    def format(self, record: logging.LogRecord) -> str:
+        message = super().format(record)
+        encoding = getattr(sys.stdout, "encoding", None)
+        if not encoding:
+            return message
+        return message.encode(encoding, errors="backslashreplace").decode(encoding)
 
 
 def find_latest_recording(base_dir: Path) -> Path:
@@ -44,30 +53,15 @@ def find_latest_recording(base_dir: Path) -> Path:
     Raises:
         FileNotFoundError: If no recording files are found.
     """
-    if not base_dir.exists():
-        raise FileNotFoundError(
-            f"No runs directory found at {base_dir.resolve()}.\n"
-            "Run examples/mock_demo.py first to generate a recording."
-        )
-
-    # Sort sessions by modification time (latest first)
-    for session_dir in sorted(
-        (p for p in base_dir.iterdir() if p.is_dir()),
-        key=lambda p: p.stat().st_mtime,
-        reverse=True,
-    ):
-        # Recordings are now under records/ subdirectory
-        records_dir = session_dir / "records"
-        if not records_dir.exists():
-            continue
-
-        match_files = sorted(
-            records_dir.glob("match_*.json"),
-            key=lambda p: p.stat().st_mtime,
-            reverse=True,
-        )
-        if match_files:
-            return match_files[0]
+    # Demos may nest Sessions under their own run directories.
+    recordings = (
+        path
+        for path in base_dir.rglob("match_*.json")
+        if path.parent.name == "records" and not path.is_symlink() and path.is_file()
+    )
+    latest = max(recordings, key=lambda path: path.stat().st_mtime_ns, default=None)
+    if latest is not None:
+        return latest
 
     raise FileNotFoundError(
         f"No match recordings found under {base_dir.resolve()}.\n"
@@ -106,7 +100,7 @@ def main() -> None:
     recording_path = args.recording or find_latest_recording(runs_root)
 
     if not recording_path.exists():
-        print(f"❌ Recording file not found: {recording_path}", file=sys.stderr)
+        print(f"Recording file not found: {recording_path}", file=sys.stderr)
         sys.exit(1)
 
     pretty_print_header("AgentDeck Replay Example")
@@ -119,12 +113,12 @@ def main() -> None:
     console_logger = logging.getLogger("replay")
     console_logger.setLevel(logging.INFO)
     handler = logging.StreamHandler(sys.stdout)
-    handler.setFormatter(logging.Formatter("[%(asctime)s] %(message)s", datefmt="%H:%M:%S"))
+    handler.setFormatter(ReplayFormatter("[%(asctime)s] %(message)s", datefmt="%H:%M:%S"))
     console_logger.addHandler(handler)
     console_logger.propagate = False
 
     # Spectators observe the replay just like a live run.
-    # MatchReporter displays full lifecycle (handshake → turns → reflections)
+    # MatchReporter displays the full lifecycle (handshake, turns, reflections).
     reporter = MatchReporter(show_state_changes=True, logger=console_logger)
     tokens = TokenUsageTracker()
     stats = StatsTracker()
@@ -139,18 +133,7 @@ def main() -> None:
         speed=args.speed,
     )
 
-    # Summaries -----------------------------------------------------------------
-    pretty_print_header("Replay Summary")
-
-    match_meta = match_data.get("metadata", {}).get("match", {})
-    winner = match_data.get("winner") or "Draw"
-    turns = match_meta.get("turns", "?")
-    duration = match_meta.get("duration")
-    if duration is not None:
-        print(f"Original Match Duration: {duration:.2f}s")
-    print(f"Winner: {winner}")
-    print(f"Turns: {turns}")
-
+    # MatchReporter already prints the declared outcome and phase or turn counts.
     pretty_print_header("Token Usage Summary")
     token_summary = tokens.get_summary()
     total = token_summary["total"]
@@ -167,21 +150,8 @@ def main() -> None:
             cost = "unavailable" if info["cost"] is None else f"${info['cost']:.4f}"
             print(f"  {player}: {info['calls']} calls | " f"{info['total_tokens']} tokens | {cost}")
 
-    pretty_print_header("Match Statistics")
-    stats_summary = stats.get_stats()
-    print(f"Total Matches: {stats_summary['total_matches']}")
-    if stats_summary.get("avg_match_duration"):
-        print("Replay Processing Duration: " f"{stats_summary['avg_match_duration']:.2f}s")
-
-    if stats_summary["players"]:
-        print("\nPlayer Performance:")
-        for player, info in stats_summary["players"].items():
-            print(f"\n{player}:")
-            print(f"  Wins: {info['wins']}")
-            print(f"  Losses: {info['losses']}")
-            print(f"  Win Rate: {info['win_rate']:.1%}")
-            print(f"  Total Turns: {info['total_turns']}")
-
+    # The tracker distinguishes collective results from individual win rates.
+    stats.display_summary()
     pretty_print_header("Replay complete")
 
 

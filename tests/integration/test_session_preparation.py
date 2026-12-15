@@ -294,6 +294,60 @@ def test_invalid_reservations_rejected_before_players(tmp_path, monkeypatch, kin
         execute_prepared_assembly(entry, prepared, output_root=root, sessions=sessions)
 
 
+def test_relative_reservation_executes_with_portable_receipt_paths(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    entry = source(tmp_path)
+    session = SessionContext.reserve("execution")
+    prepared = prepare_assembly(entry, session=session)
+    execution = execute_prepared_assembly(
+        entry, prepared, output_root="execution", sessions={"local": session}
+    )
+    assert execution.complete and len(execution.records) == 2
+    dispatch = read(tmp_path / "execution" / "dispatch" / "0001.json")
+    assert dispatch["session_path"] == session.session_id
+    assert all(path.parent == session.record_path.parent for path in execution.records)
+
+
+def test_default_session_keeps_one_record_root_across_directory_changes(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    other = tmp_path / "other"
+    other.mkdir()
+    with AgentDeck(session=AgentDeckConfig(log_level=None)) as deck:
+        monkeypatch.chdir(other)
+        result = deck.play([MockPlayer("A"), MockPlayer("B")], game=FixedDamageGame())
+        assert result.recording_health["status"] == "complete"
+    root = tmp_path / "agentdeck_runs" / deck.session.session_id
+    assert read(root / "closure.json")["failed"] is False
+    assert len(assert_session_record(root)["batches"]) == 1
+    assert not (other / "agentdeck_runs").exists()
+
+
+def test_prepared_policy_cannot_drift_between_binding_and_activation(tmp_path, monkeypatch):
+    entry = source(tmp_path)
+    root = tmp_path / "execution"
+    session = SessionContext.reserve(root)
+    prepared = prepare_assembly(entry)
+
+    def change_policy(_):
+        session.config.conclusion.enabled = True
+        session.config.max_turns = 1
+        return []
+
+    monkeypatch.setattr(PlayerFactory, "create", lambda _: pytest.fail("Player constructed"))
+    with pytest.raises(AssemblyExecutionError, match="configuration does not match prepared run"):
+        execute_prepared_assembly(
+            entry,
+            prepared,
+            output_root=root,
+            sessions={"local": session},
+            runtime_monitor_factory=change_policy,
+        )
+    assert session.read_record()["activation"] is None
+    assert not (session.directory / "activation.json").exists()
+    assert not list(root.rglob("batch_*.json"))
+    assert not list(root.rglob("match_*.json"))
+
+
 def test_session_preparation_storage_failure_is_not_success(tmp_path, monkeypatch):
     import agentdeck.core._durable_json as storage
 

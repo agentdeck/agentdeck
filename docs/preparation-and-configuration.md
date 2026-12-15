@@ -258,16 +258,25 @@ Preserved producer provenance may establish that an untagged artifact was create
 before the requirement. File modification times, directory naming or merely
 lacking `session_id` do not establish that. No historical files are rewritten.
 
-The plan hash identifies what was prepared and requested for execution, not human
-approval. Core owns operational identity and never grants authorization. For
-Miningames, the normative product policy lives in its
-`docs/product/SEMANTIC-MODEL-v0.3.md` §6 and
-`specs/SPEC-EXPLORATION-OPERATIONS.md` OP06–OP08. This guide is an integration
-explanation, not a second approval policy. The product decides whether the
-existing delegation covers a correction; a new hash neither grants permission
-nor automatically requires another confirmation. A Miningames Run need not equal a Core Session;
-link the actual Sessions and receipts. The reason for a correction and the meaning
-of a comparison remain product/research contributions, not inferences from file order.
+The plan hash identifies what was prepared and requested for execution. The
+calling application decides whether existing authorization covers a correction.
+A new hash by itself neither grants permission nor requires another confirmation.
+One downstream run may span several Core Sessions. Link the actual Sessions and
+receipts, and document the reason for a correction explicitly. File order alone
+cannot establish that reason or the meaning of a comparison.
+
+## Session configuration and reuse
+
+Treat `AgentDeckConfig` as input for a new Session. Set the policy before
+creating the context. Changing the original settings later cannot change the
+active turn limit, logging, conclusion policy or provider-call custody. Create
+a new Session for different settings. Host monitors still receive notifications.
+
+With `seed=None`, each new Session resolves its own seed. Inspect
+`deck.session.seed` to save that value for reuse. Passing an explicit seed to
+`play` overrides it for that Batch alone. Use integer seeds and counts. A
+fractional number or a boolean cannot identify an integer seed or Match count.
+The [release notes](releases/0.6.0.md) describe how to interpret older Records.
 
 ## What validation means
 

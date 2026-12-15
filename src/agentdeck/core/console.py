@@ -19,6 +19,8 @@ from .configuration import (
     execution_configuration,
     ordering_conflict,
     roster_diagnostics,
+    validate_batch_numbers,
+    validate_seed,
 )
 from .event_factory import EventFactory
 from .event_bus import EventBus
@@ -554,7 +556,7 @@ class _MatchWorker:
                 execution_configuration=execution_configuration(
                     game=self.game,
                     players=ordered_players,
-                    config=self.console.config,
+                    config=self.console._config,
                     seed=runtime.seed,
                     seed_source=self.batch_ctx.seed_source,
                     base_seed=self.batch_ctx.seed,
@@ -993,7 +995,7 @@ class _MatchWorker:
                 handshake_template_id="default",
                 metadata={
                     "interaction_protocol": phase_protocol(
-                        self.game, player, "handshake", self.console.config
+                        self.game, player, "handshake", self.console._config
                     ),
                     "game_instructions": getattr(self.game, "instructions", ""),
                     "allowed_actions": getattr(self.game, "allowed_actions", []),
@@ -1153,7 +1155,7 @@ class _MatchWorker:
         if interaction is None:
             from .interaction import resolve_turn_interaction
 
-            config = self.console.config
+            config = self.console._config
             interaction = resolve_turn_interaction(game, player, player_view, turn_context, config)
         decision_kwargs = {"interaction": interaction} if interaction is not None else {}
         try:
@@ -1455,7 +1457,7 @@ class _MatchWorker:
         concluding_player = None
         conclusion_reflection: Optional[str] = None
 
-        policy = self.console.config.conclusion
+        policy = self.console._config.conclusion
         concluding_players = _resolve_concluding_players(policy, players, result.winner)
         if not concluding_players:
             return
@@ -1644,30 +1646,30 @@ class Console:
                 session policy.
             session_factory: Custom factory producing SessionState from config.
         """
-        if session is not None:
-            base_config = session.config
-            session.ensure_directories()
-        else:
-            base_config = config or AgentDeckConfig()
-            session = SessionContext.create(base_config)
-            session.ensure_directories()
+        validate_seed(seed)
+        if session is None:
+            session = SessionContext.create(config or AgentDeckConfig())
+        base_config = session._policy._snapshot()
+        session.ensure_directories()
 
         self._session_seed_source = (
             "console_seed"
             if seed is not None
-            else "session_seed" if session.seed is not None else "generated_session_seed"
+            else "session_seed" if base_config.seed is not None else "generated_session_seed"
         )
         self._prepared_configuration: Optional[Dict[str, Any]] = None
         self._session_context = session
         resolved_seed = seed
         if resolved_seed is None:
-            resolved_seed = session.seed if session.seed is not None else _entropy_seed()
-        if base_config.seed is None:
-            base_config.seed = resolved_seed
+            resolved_seed = base_config.seed if base_config.seed is not None else _entropy_seed()
+        base_config.seed = resolved_seed
+        # One effective policy drives execution and evidence. Public configuration
+        # handles are inspection copies, including on a caller-owned reservation.
+        self._config = base_config
+        session._resolved_config = base_config
 
         factory = session_factory or self._default_session_factory
-        self.session_state = factory(base_config, session, resolved_seed)
-        self.config = base_config
+        self.session_state = factory(base_config._snapshot(), session, resolved_seed)
 
         self.logger = logger
         self.recorder = recorder
@@ -1765,6 +1767,7 @@ class Console:
             raise RuntimeError("Console session already closed")
         if getattr(self, "_checkpoint_session", None) is not None or self._current_batch_id:
             raise CheckpointError("Console already has an active execution")
+        validate_seed(seed)
         with _CheckpointSession(
             self, game, players, checkpoint=checkpoint, resume=resume, seed=seed
         ) as checkpoint_session:
@@ -1776,6 +1779,8 @@ class Console:
                     matches=1,
                     seed=checkpoint_session.seed,
                     batch_id=checkpoint_session.batch_id,
+                    # Resume retains the original MATCH_START and its seed provenance.
+                    _seed_source="play_seed" if seed is not None else self._session_seed_source,
                 )
                 assert self.recorder is not None  # Checked by _CheckpointSession composition.
                 health = self.recorder.delivery_health(results, checkpoint_session.batch_id)
@@ -1789,6 +1794,11 @@ class Console:
                 return result
             finally:
                 self._checkpoint_session = None
+
+    @property
+    def config(self) -> AgentDeckConfig:
+        """Inspect the effective Session policy without changing live execution."""
+        return self._config._snapshot()
 
     def run(
         self,
@@ -1804,14 +1814,13 @@ class Console:
         """Execute a batch of matches and return MatchResult instances."""
         if self._session_closed:
             raise RuntimeError("Console session already closed")
-        if matches <= 0:
-            raise ValueError("matches must be >= 1")
+        validate_batch_numbers(matches, seed)
         if batch_id is not None and not batch_id.strip():
             raise ValueError("batch_id cannot be empty")
 
         self._validate_execution_components(game, players)
 
-        diagnostics = roster_diagnostics(self.config, [p.name for p in players])
+        diagnostics = roster_diagnostics(self._config, [p.name for p in players])
         if diagnostics:
             raise ConfigurationError(diagnostics)
         batch_id = batch_id or self._next_batch_id()
@@ -1863,7 +1872,7 @@ class Console:
             # concurrency == 1: Use legacy direct path (byte-for-byte compatible)
             # concurrency > 1: Use parallel path UNLESS game uses previous_match_result
 
-            if self.session_state.config.concurrency == 1:
+            if self._config.concurrency == 1:
                 for player in players:
                     player.controller.bind_game(game)
                 # Legacy path: Direct play_match calls (no deep-copy isolation)
@@ -1930,7 +1939,7 @@ class Console:
 
                     if (
                         result.metadata.get("outcome") == "unavailable"
-                        and self.session_state.config.unavailable_match_policy == "stop_batch"
+                        and self._config.unavailable_match_policy == "stop_batch"
                     ):
                         raise BatchStoppedError(
                             outcome="unavailable",
@@ -1975,7 +1984,7 @@ class Console:
                         self.logger.warning(
                             f"Falling back to sequential execution (concurrency=1): "
                             f"game.get_player_order() may use previous_match_result "
-                            f"(not supported in parallel mode). Requested concurrency={self.session_state.config.concurrency}."
+                            f"(not supported in parallel mode). Requested concurrency={self._config.concurrency}."
                         )
                     _, seeds_used = self._run_sequential(
                         game=game,
@@ -2195,7 +2204,7 @@ class Console:
         """
         from concurrent.futures import ThreadPoolExecutor, as_completed
 
-        concurrency = self.session_state.config.concurrency
+        concurrency = self._config.concurrency
         batch_start_time = time.time()
 
         # Emit CONSOLE_BATCH_START - SPEC-MONITOR v1.0.0 §6.2 EM3
@@ -2639,7 +2648,7 @@ class Console:
         original_players = list(players)  # Keep original for metadata
         if game_ordered is not None:
             if not self._is_default_fairness_policy():
-                raise ordering_conflict(self.config)
+                raise ordering_conflict(self._config)
             # Game overrode ordering - validate (H4)
             self._validate_player_list(players, game_ordered)
             ordered_players = game_ordered
@@ -2705,7 +2714,7 @@ class Console:
 
     def _execution_configuration(self) -> Dict[str, Any]:
         """Preserve the resolved settings in the execution event, including replay input."""
-        config = self.session_state.config
+        config = self._config
         policy = config.conclusion
         return {
             "max_turns": config.max_turns,
@@ -3100,7 +3109,7 @@ class Console:
                     execution_configuration=execution_configuration(
                         game=game,
                         players=ordered_players,
-                        config=self.config,
+                        config=self._config,
                         seed=runtime.seed,
                         seed_source=batch_ctx.seed_source,
                         base_seed=batch_ctx.seed,
@@ -3565,7 +3574,7 @@ class Console:
         if interaction is None:
             from .interaction import resolve_turn_interaction
 
-            config = self.console.config if hasattr(self, "console") else self.config
+            config = self.console._config if hasattr(self, "console") else self._config
             interaction = resolve_turn_interaction(game, player, player_view, turn_context, config)
         decision_kwargs = {"interaction": interaction} if interaction is not None else {}
         try:
@@ -3908,9 +3917,9 @@ class Console:
 
     def _is_default_fairness_policy(self) -> bool:
         return (
-            self.config.pairing_policy == "none"
-            and self.config.first_player_policy == "random"
-            and self.config.fixed_first_player_index == 0
+            self._config.pairing_policy == "none"
+            and self._config.first_player_policy == "random"
+            and self._config.fixed_first_player_index == 0
         )
 
     def _build_fairness_policy_metadata(
@@ -3921,14 +3930,14 @@ class Console:
         first_player: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         metadata: Dict[str, Any] = {
-            "pairing_policy": self.config.pairing_policy,
-            "first_player_policy": self.config.first_player_policy,
+            "pairing_policy": self._config.pairing_policy,
+            "first_player_policy": self._config.first_player_policy,
         }
-        if self.config.first_player_policy == "fixed":
-            metadata["fixed_first_player_index"] = self.config.fixed_first_player_index
+        if self._config.first_player_policy == "fixed":
+            metadata["fixed_first_player_index"] = self._config.fixed_first_player_index
         if match_index is not None:
             metadata["match_index"] = match_index
-        if self.config.pairing_policy == "paired_side_swap" and match_index is not None:
+        if self._config.pairing_policy == "paired_side_swap" and match_index is not None:
             metadata["pair_index"] = match_index // 2
             metadata["side_swap"] = bool(match_index % 2)
         if player_order is not None:
@@ -3940,7 +3949,7 @@ class Console:
     def _derive_match_seed(self, base_seed: Optional[int], index: int) -> Optional[int]:
         if base_seed is None:
             return None
-        if self.config.pairing_policy == "paired_side_swap":
+        if self._config.pairing_policy == "paired_side_swap":
             return base_seed + (index // 2)
         return base_seed + index
 
@@ -4010,27 +4019,27 @@ class Console:
         if not players:
             return []
 
-        if self.config.first_player_policy == "random":
+        if self._config.first_player_policy == "random":
             ordered_players = self._shuffle_players(players, rng)
-        elif self.config.first_player_policy == "fixed":
-            if self.config.fixed_first_player_index >= len(players):
+        elif self._config.first_player_policy == "fixed":
+            if self._config.fixed_first_player_index >= len(players):
                 raise ValueError("fixed_first_player_index must be less than the number of players")
-            fixed_player = players[self.config.fixed_first_player_index]
+            fixed_player = players[self._config.fixed_first_player_index]
             ordered_players = [fixed_player] + [
                 player
                 for idx, player in enumerate(players)
-                if idx != self.config.fixed_first_player_index
+                if idx != self._config.fixed_first_player_index
             ]
         else:  # alternating
             base_index = (
                 match_index // 2
-                if self.config.pairing_policy == "paired_side_swap"
+                if self._config.pairing_policy == "paired_side_swap"
                 else match_index
             )
             offset = base_index % len(players)
             ordered_players = list(players[offset:]) + list(players[:offset])
 
-        if self.config.pairing_policy == "paired_side_swap":
+        if self._config.pairing_policy == "paired_side_swap":
             if len(players) != 2:
                 raise ValueError("pairing_policy='paired_side_swap' requires exactly 2 players")
             if match_index % 2 == 1:
@@ -4124,7 +4133,7 @@ class Console:
                 seed=runtime.seed,
                 handshake_template_id="default",
                 metadata={
-                    "interaction_protocol": phase_protocol(game, player, "handshake", self.config),
+                    "interaction_protocol": phase_protocol(game, player, "handshake", self._config),
                     "game_instructions": getattr(game, "instructions", ""),
                     "allowed_actions": getattr(game, "allowed_actions", []),
                     "default_handshake_template": getattr(game, "default_handshake_template", None),
@@ -4277,7 +4286,7 @@ class Console:
         concluding_player = None
         conclusion_reflection: Optional[str] = None
 
-        policy = self.config.conclusion
+        policy = self._config.conclusion
         concluding_players = _resolve_concluding_players(policy, players, match_result.winner)
         if not concluding_players:
             return

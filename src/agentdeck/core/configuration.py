@@ -34,6 +34,23 @@ class ConfigurationError(ValueError):
         super().__init__("; ".join(f"{d.location}: {d.message}" for d in diagnostics))
 
 
+def _integer(value: Any) -> bool:
+    """Use the same integer domain as Assembly declarations and Record replay."""
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def validate_seed(seed: int | None) -> None:
+    if seed is not None and not _integer(seed):
+        raise TypeError(f"'seed' must be an integer or None, got {type(seed).__name__}")
+
+
+def validate_batch_numbers(matches: int, seed: int | None) -> None:
+    """Reject invalid dispatch arguments before a Batch can be registered."""
+    if not _integer(matches) or matches < 1:
+        raise ValueError(f"'matches' must be >= 1 and an integer, got {matches!r}")
+    validate_seed(seed)
+
+
 def session_diagnostics(config: Any, *, location: str = "session") -> list[ConfigurationDiagnostic]:
     """All independent checks of the public session fields, shared with runtime."""
     result = []
@@ -42,6 +59,12 @@ def session_diagnostics(config: Any, *, location: str = "session") -> list[Confi
         if not ok:
             result.append(ConfigurationDiagnostic(code, "error", f"{location}.{field}", message))
 
+    require(
+        config.seed is None or _integer(config.seed),
+        "invalid_seed",
+        "seed",
+        "seed must be an integer or None",
+    )
     require(
         config.log_level is None or isinstance(config.log_level, LogLevel),
         "invalid_log_level",
@@ -73,13 +96,13 @@ def session_diagnostics(config: Any, *, location: str = "session") -> list[Confi
         "Expected None or contract-v1",
     )
     require(
-        config.concurrency >= 1,
+        _integer(config.concurrency) and config.concurrency >= 1,
         "invalid_concurrency",
         "concurrency",
-        f"concurrency must be >= 1, got {config.concurrency}. Use concurrency=1 for sequential execution.",
+        f"concurrency must be >= 1 and an integer, got {config.concurrency!r}. Use concurrency=1 for sequential execution.",
     )
     require(
-        config.unavailable_match_policy in {"continue", "stop_batch"},
+        config.unavailable_match_policy in ("continue", "stop_batch"),
         "invalid_unavailable_policy",
         "unavailable_match_policy",
         "unavailable_match_policy must be one of ['continue', 'stop_batch']",
@@ -90,33 +113,49 @@ def session_diagnostics(config: Any, *, location: str = "session") -> list[Confi
         "concurrency",
         "unavailable_match_policy='stop_batch' requires concurrency=1 so no later Match has already started",
     )
-    require(config.max_turns >= 1, "invalid_max_turns", "max_turns", "max_turns must be >= 1")
     require(
-        config.provider_call_custody in {"volatile", "durable"},
+        _integer(config.max_turns) and config.max_turns >= 1,
+        "invalid_max_turns",
+        "max_turns",
+        "max_turns must be >= 1 and an integer",
+    )
+    require(
+        config.provider_call_custody in ("volatile", "durable"),
         "invalid_custody",
         "provider_call_custody",
         "provider_call_custody must be 'volatile' or 'durable'",
     )
     require(
-        config.pairing_policy in {"none", "paired_side_swap"},
+        config.pairing_policy in ("none", "paired_side_swap"),
         "invalid_pairing",
         "pairing_policy",
         "pairing_policy must be one of ['none', 'paired_side_swap']",
     )
     require(
-        config.first_player_policy in {"random", "fixed", "alternating"},
+        config.first_player_policy in ("random", "fixed", "alternating"),
         "invalid_first_player",
         "first_player_policy",
         "first_player_policy must be one of ['alternating', 'fixed', 'random']",
     )
     require(
-        config.fixed_first_player_index >= 0,
+        _integer(config.fixed_first_player_index) and config.fixed_first_player_index >= 0,
         "invalid_first_index",
         "fixed_first_player_index",
-        "fixed_first_player_index must be >= 0",
+        "fixed_first_player_index must be >= 0 and an integer",
+    )
+    from .session import ConclusionPolicy
+
+    if not isinstance(config.conclusion, ConclusionPolicy):
+        require(False, "invalid_conclusion", "conclusion", "Expected a ConclusionPolicy")
+        return result
+    require(
+        isinstance(config.conclusion.enabled, bool),
+        "invalid_conclusion_enabled",
+        "conclusion.enabled",
+        "ConclusionPolicy.enabled must be a boolean",
     )
     require(
-        config.conclusion.mode in {"all", "winner", "loser", "specific"},
+        config.conclusion.mode in ("all", "winner", "loser", "specific"),
         "invalid_conclusion",
         "conclusion.mode",
         "ConclusionPolicy.mode must be one of ['all', 'loser', 'specific', 'winner']",
@@ -152,7 +191,11 @@ def roster_diagnostics(
                 f"paired_side_swap requires exactly 2 players; observed {len(names)}",
             )
         )
-    if config.first_player_policy == "fixed" and config.fixed_first_player_index >= len(names):
+    if (
+        config.first_player_policy == "fixed"
+        and _integer(config.fixed_first_player_index)
+        and config.fixed_first_player_index >= len(names)
+    ):
         result.append(
             ConfigurationDiagnostic(
                 "fixed_index_out_of_range",
@@ -162,7 +205,7 @@ def roster_diagnostics(
             )
         )
     if (
-        config.conclusion.enabled
+        getattr(config.conclusion, "enabled", False) is True
         and config.conclusion.mode == "specific"
         and config.conclusion.player not in names
     ):

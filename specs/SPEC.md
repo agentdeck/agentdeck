@@ -1,8 +1,8 @@
 # AgentDeck Implementation Specification
 
-**Version**: 2.8 (Local distribution + programmable runtime)
+**Version**: 2.8.1
 **Status**: Active
-**Last Updated**: 2026-10-22
+**Last Updated**: 2026-12-15
 **Purpose**: Navigation hub for AgentDeck architecture and component specifications
 
 > This document provides high-level orientation for AgentDeck's design philosophy, architecture, and navigation to detailed component specifications. For implementation details, consult the component specs linked below.
@@ -43,7 +43,7 @@ By separating these concerns, AgentDeck keeps execution **composable, observable
 
 ### 1.3 Core Capabilities
 - Rapid execution (games in ~15 lines, runs in ~3 lines)
-- Comprehensive data collection (every decision, timing, reasoning captured)
+- Decision, timing and response evidence, including stated rationales when supplied
 - Flexible observation (spectators work identically for live and replay)
 - Controlled reproducibility (framework randomness via seeded execution)
 
@@ -223,7 +223,7 @@ All component specifications follow the lean spec format with numbered invariant
 
 | Component | Version | Status | Description |
 |-----------|---------|--------|-------------|
-| [AgentDeck](SPEC-AGENTDECK.md) | 0.5.0 | Final | Public API facade for the framework |
+| [AgentDeck](SPEC-AGENTDECK.md) | 0.5.2 | Final | Public API facade and Session configuration |
 | [Console](SPEC-CONSOLE.md) | 0.15.1 | Final | Execution engine for session/match lifecycle |
 | [Observability / EventBus](SPEC-OBSERVABILITY.md) | 2.1.0 | Final | Event distribution, emission responsibilities, and spectator routing |
 | [Gameplay Event Data](SPEC-GAMEPLAY-EVENT-DATA.md) | 2.2.0 | Final | Canonical decision attribution and provider-call payload shared by live, Record, and replay |
@@ -265,7 +265,7 @@ All component specifications follow the lean spec format with numbered invariant
 | [Match Surface Projection](SPEC-MATCH-SURFACE-PROJECTION.md) | 0.7.0 | Final | Factual projection including turn context and provider-call provenance |
 | [Debug Viewer](SPEC-DEBUG-VIEWER.md) | 0.7.0 | Approved / Implemented | Local inspection of Game rules, configurations, events and exact evidence |
 | [Record Migration](SPEC-RECORD-MIGRATION.md) | 1.1.0 | Final | Copied migration with source provenance |
-| [Viewer](SPEC-VIEWER.md) | 0.6.0 | Legacy / Frozen | Offline browser replay viewer for Recorder v1.3 artifacts; not kept compatible with Recorder v2.0 |
+| [Viewer](SPEC-VIEWER.md) | 0.7.0 | Legacy / Frozen | Offline browser replay viewer for Recorder v1.3 artifacts; not kept compatible with Recorder v2.0 |
 
 ### 4.4 Research Contracts
 
@@ -292,7 +292,7 @@ All component specifications follow the lean spec format with numbered invariant
 | [Runtime](SPEC-RUNTIME.md) | 1.2.0 | Active | Pinned interpreter/dependencies and native archives |
 | [Local Setup](SPEC-LOCAL-SETUP.md) | 0.4.1 | Final | Native bootstrap, reuse and atomic activation |
 | [Documentation](SPEC-DOCS.md) | 0.1.1 | Final | Versioned offline specs, examples and migration guides |
-| [Local Safety](SPEC-LOCAL-SAFETY.md) | 0.3.0 | Final | Explicit local execution and credential boundaries |
+| [Local Safety](SPEC-LOCAL-SAFETY.md) | 0.3.0 | Active | Explicit local execution and credential boundaries |
 
 ---
 
@@ -384,23 +384,21 @@ For detailed authoring guidelines, design patterns, and architectural decisions,
 ## 8. Public API
 
 ```python
-# Everything users need is in the top-level import
+# Selected top-level imports
 from agentdeck import (
     # Main
-    AgentDeck,
+    AgentDeck, AgentDeckConfig, SessionContext,
 
     # Base classes for extension
-    Game, TurnBasedGame,
+    Game, TurnBasedGame, SimultaneousGame,
     Player, Renderer, Controller, Spectator,
 
     # Types
     ActionResult, GameStatus, MatchResult, MatchResults,
     Event, LogLevel,
 
-    # Provider-backed Players
-    GPTPlayer,           # OpenAI integration (MANDATORY)
-    ClaudePlayer,        # Anthropic integration (CORE)
-    GeminiPlayer,        # Google integration (CORE)
+    # Provider-backed Players use optional SDKs
+    GPTPlayer, ClaudePlayer, GeminiPlayer, OllamaPlayer, TypeSafePlayer,
 
     # Human-controlled Player
     HumanPlayer,
@@ -413,28 +411,12 @@ from agentdeck import (
 
 ---
 
-## 9. Version History
-
-### v2.0 (2025-01-27) - Lean Navigation
-- **Breaking Change**: Restructured as navigation hub to component specs
-- Archived detailed content outside this repo
-- Added component specification table with versions and status
-- Added quick start example and file structure
-- Reduced from 1360 lines to ~250 lines (navigation-only)
-- **Rationale**: Component specs ([SPEC-GAME.md](SPEC-GAME.md), [SPEC-PLAYER.md](SPEC-PLAYER.md), etc.) are source of truth. This document now provides high-level orientation and navigation, preventing sync issues.
-
-### v1.0 (2025-01-24) - Full Specification
-- Comprehensive implementation specification (archived outside this repo)
-- Detailed component contracts, data flows, and examples
-
----
-
-## 10. References
+## 9. References
 
 ### External Documentation
 - [README.md](../README.md) - Project overview and getting started
 - [Contributing Guide](../CONTRIBUTING.md) - Development workflow
-- API Reference (planned)
+- [Release and migration notes](../docs/releases/0.6.0.md)
 
 ### Related Specifications
 - All component specs linked in Section 4
@@ -443,4 +425,4 @@ from agentdeck import (
 
 ---
 
-**Note**: This is the lean navigation version (v2.0). The v1.0 full specification is archived outside this repo.
+The linked component specifications define the behavior of each public interface.

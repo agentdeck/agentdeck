@@ -218,7 +218,7 @@ def _build_provenance(
         "source_artifact": str(source_path.resolve()) if source_path else None,
         "migration_script": "scripts/migrate_agentic_edge_records_v2.py",
         "migration_target_schema": "2.0",
-        "migrated_at": datetime.datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "migrated_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     }
 
 

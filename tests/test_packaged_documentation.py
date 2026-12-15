@@ -69,13 +69,13 @@ def test_doc2_real_wheel_sdist_rebuild_and_installed_discovery(tmp_path):
     environment.pop("PYTHONPATH", None)
     environment["PIP_NO_INDEX"] = "1"
 
-    def command(*arguments, cwd):
+    def command(*arguments, cwd, encoding="utf-8"):
         result = subprocess.run(
             [sys.executable, "-X", "utf8", *arguments],
             cwd=cwd,
             env=environment,
             text=True,
-            encoding="utf-8",
+            encoding=encoding,
             capture_output=True,
             timeout=180,
             check=False,
@@ -135,6 +135,7 @@ def test_doc2_real_wheel_sdist_rebuild_and_installed_discovery(tmp_path):
             "docs/research-arc.md",
             "docs/local-first.md",
             "docs/releases/0.5.0.md",
+            f"docs/releases/{index['package_version']}.md",
             "docs/e2e-hardening-migration.md",
             "docs/checkpoint-and-continuation.md",
             "docs/preparation-and-configuration.md",
@@ -225,7 +226,8 @@ def test_doc2_real_wheel_sdist_rebuild_and_installed_discovery(tmp_path):
         assert (example_output / "debug.html").is_file()
 
         battle_example = installed / "agentdeck/examples/battle_teams.py"
-        battle_output = tmp_path / f"battle-{number}"
+        replay_workspace = tmp_path / f"replay-{number}"
+        battle_output = replay_workspace / "agentdeck_runs" / "teams-demo"
         battle_script = (
             "import sys,runpy; "
             f"sys.path.insert(0,{str(installed)!r}); "
@@ -239,6 +241,31 @@ def test_doc2_real_wheel_sdist_rebuild_and_installed_discovery(tmp_path):
         assert battle["metadata"]["match"]["team_outcomes"] == {"blue": "win", "red": "loss"}
         assert len(battle["players"]) == 4
         assert (battle_output / "debug.html").is_file()
+
+        # Replay the examples' actual Records from an installation with no checkout.
+        replay_example = installed / "agentdeck/examples/replay_minimal.py"
+
+        def replay(*args, encoding="utf-8"):
+            replay_script = (
+                "import sys,runpy; "
+                f"sys.stdout.reconfigure(encoding={encoding!r},errors='strict'); "
+                f"sys.path.insert(0,{str(installed)!r}); "
+                f"sys.argv={[str(replay_example), '--speed', '0', *args]!r}; "
+                f"runpy.run_path({str(replay_example)!r},run_name='__main__')"
+            )
+            report = command("-I", "-c", replay_script, cwd=replay_workspace, encoding=encoding)
+            assert report.stderr == ""
+            return report.stdout
+
+        # Simulate a redirected Windows stream while discovering a nested Session.
+        team_summary = replay(encoding="cp1252")
+        assert "Team blue: win" in team_summary and "Team red: loss" in team_summary
+        assert "Win Rate: Not applicable" in team_summary
+        assert "Winner: Draw" not in team_summary
+        joint_summary = replay("--recording", example_receipt["record"])
+        assert "No winner declared" in joint_summary
+        assert "Resolved phases: 2" in joint_summary
+        assert "Winner: Draw" not in joint_summary
 
         # The helper is copied outside the checkout; its only library path is the installed wheel.
         helper = tmp_path / "debug_acceptance.py"
