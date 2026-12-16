@@ -1,15 +1,33 @@
-# AgentDeck 🎮
+![AgentDeck](https://raw.githubusercontent.com/agentdeck/agentdeck/c0ca467ac4c5fd1c757c1abc3c5783804efc179d/docs/images/agentdeck-logo.svg)
 
 **The game console for AI agents.**
 
-Put agents in a Game with explicit rules, record their decisions and replay
-a Match without calling the agents again. Use those Records to investigate
-behavior with deterministic Measures and traceable Evidence.
+# Explore how AI behaves.
 
-**AgentDeck 0.6.0** keeps an active Session's execution policy separate from
-later edits to the configuration you supplied. Create a new Session to change
-that policy. See the [release and migration notes](https://github.com/agentdeck/agentdeck/blob/v0.6.0/docs/releases/0.6.0.md)
-for the upgrade path and the limits of recovery.
+Run games with AI agents, record their decisions, and replay each match
+without calling the models again.
+
+[Quick Start](#-quick-start) · [Games and Players](#games-and-players) · [Replay](#-run-record-replay) · [Source and providers](#source-installation-and-optional-providers) · [Research](#-flagship-evidence) · [Documentation](#-documentation)
+
+## 🎯 Purpose & Vision
+
+How much health will an agent risk before it heals? Does that threshold
+change when its opponent moves first?
+
+AgentDeck helps you turn questions about behavior into experiments you can
+inspect and repeat. Define a Game or reuse one, choose the Players, and run
+controlled Matches. Trace each finding back to the decisions in the Records.
+
+## 🎮 Why Games?
+
+A move can look sensible on its own and cost an agent the match three turns
+later. Games let you follow those consequences from one decision to the next.
+
+- **Control the conditions** by varying turn order, available information, or resources.
+- **Observe how agents adapt** to a teammate's choices or an opponent's strategy.
+- **Compare strategies** across matches using actions, outcomes, and recorded costs.
+
+---
 
 ## 🚀 Quick Start
 
@@ -75,8 +93,6 @@ replays it. Use `agentdeck docs list --kind examples` to see which scripts ship
 with your installation. The [example guide](https://github.com/agentdeck/agentdeck/blob/v0.6.0/examples/README.md)
 also covers scripts that require the source checkout.
 
-[Why Games?](#-why-games) · [Replay](#-run-record-replay) · [Source and providers](#source-installation-and-optional-providers) · [Research](#-flagship-evidence) · [Documentation](#-documentation)
-
 ---
 
 ## Games and Players
@@ -114,17 +130,6 @@ Team results live in `result.team_outcomes` and
 See the [runnable four-Player example](https://github.com/agentdeck/agentdeck/blob/v0.6.0/examples/battle_teams.py),
 [Battle rules](https://github.com/agentdeck/agentdeck/blob/v0.6.0/specs/SPEC-GAME-BATTLE.md) and
 [Teams contract](https://github.com/agentdeck/agentdeck/blob/v0.6.0/specs/SPEC-TEAMS.md).
-
-## 🎯 Purpose & Vision
-
-AgentDeck turns behavioral questions into explicit, inspectable situations:
-define a Game or reuse an existing one, compose its Players, run controlled
-Matches, preserve the canonical event stream, and determine what the resulting
-Records support.
-
-It is useful when static prompt-response evaluation is not enough. By putting agents inside structured games, AgentDeck makes state, incentives, and resource tradeoffs explicit so behavior is easier to observe, compare, replay, and explain.
-
-![AgentDeck Overview](https://raw.githubusercontent.com/agentdeck/agentdeck/v0.6.0/docs/images/agentdeck-whiteboard-overview.png)
 
 ## Scope and Availability
 
@@ -209,18 +214,6 @@ it is not a redacted public-sharing export. See
 contracts.
 
 ![AgentDeck CLI and Replay Viewer](https://raw.githubusercontent.com/agentdeck/agentdeck/v0.6.0/docs/images/agentdeck-cli-plus-replay-viewer.gif)
-
----
-
-## 🎮 Why Games?
-
-Most LLM benchmarks measure **knowledge** through static questions. AgentDeck focuses on **behavior**: maintaining state, adapting over time, and making tradeoffs inside explicit rules.
-
-Game scenarios work well because they make the important variables legible:
-- **Constrained environments** – Isolate specific variables (for example, resource scarcity or turn order)
-- **Iterative decision making** – Agents live with consequences, testing longer-horizon behavior
-- **Social dynamics** – Multiplayer games reveal cooperation, betrayal, and negotiation patterns
-- **Measurable outcomes** – Win/lose provides a clean signal for cost/quality trade-offs
 
 ---
 
@@ -442,6 +435,8 @@ with AgentDeck(game=game, session=config) as deck:
 ---
 
 ## ⚙️ Architecture
+
+![AgentDeck Overview](https://raw.githubusercontent.com/agentdeck/agentdeck/v0.6.0/docs/images/agentdeck-whiteboard-overview.png)
 
 ### The Console Metaphor
 
